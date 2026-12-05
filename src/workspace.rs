@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use duckdb::Connection;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use crate::engine::{
     format_quack_endpoint, load_env_files, load_quack_extension, open_duckdb_connection,
@@ -224,12 +226,78 @@ impl WorkspaceApplyReport {
 }
 
 /// Target Quack control server for `Ctrl+U` (either directly attached or a DuckLake's Quack metadata server).
+/// Ephemeral in-memory Quack credentials remembered for ad-hoc `Ctrl+A` attachments in the
+/// current process so `Ctrl+U` can immediately inspect/manage a DuckLake-on-Quack server
+/// without requiring `Ctrl+S` save or `QUACK_TOKEN` in `.env`. Never persisted to disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionQuackCreds {
+    pub token: String,
+    pub client_id: Option<String>,
+    pub disable_ssl: bool,
+}
+
+static SESSION_QUACK_CREDS: OnceLock<Mutex<HashMap<String, SessionQuackCreds>>> = OnceLock::new();
+
+/// Records ad-hoc session Quack credentials in memory under both the normalized endpoint
+/// (e.g. `quack:127.0.0.1:9491`) and optional catalog alias.
+pub fn register_session_quack_creds(
+    endpoint: Option<&str>,
+    alias: Option<&str>,
+    token: &str,
+    client_id: Option<&str>,
+    disable_ssl: bool,
+) {
+    let tok = token.trim();
+    if tok.is_empty() {
+        return;
+    }
+    let creds = SessionQuackCreds {
+        token: tok.to_string(),
+        client_id: client_id
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string()),
+        disable_ssl,
+    };
+    let map = SESSION_QUACK_CREDS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        if let Some(ep) = endpoint.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            guard.insert(format!("ep:{}", ep.to_ascii_lowercase()), creds.clone());
+        }
+        if let Some(al) = alias.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            guard.insert(format!("alias:{}", al.to_ascii_lowercase()), creds);
+        }
+    }
+}
+
+/// Looks up in-memory ad-hoc session Quack credentials by endpoint first, then by alias.
+pub fn lookup_session_quack_creds(
+    endpoint: Option<&str>,
+    alias: Option<&str>,
+) -> Option<SessionQuackCreds> {
+    let map = SESSION_QUACK_CREDS.get()?;
+    let guard = map.lock().ok()?;
+    if let Some(ep) = endpoint.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some(c) = guard.get(&format!("ep:{}", ep.to_ascii_lowercase())) {
+            return Some(c.clone());
+        }
+    }
+    if let Some(al) = alias.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some(c) = guard.get(&format!("alias:{}", al.to_ascii_lowercase())) {
+            return Some(c.clone());
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuackControlTarget {
     pub label: String,
     pub attached_alias: Option<String>,
     pub quack_endpoint: Option<String>,
     pub token_env: Option<String>,
+    pub fallback_token_env: Option<String>,
+    pub inline_token: Option<String>,
     pub client_id: Option<String>,
     pub disable_ssl: bool,
 }
@@ -884,13 +952,16 @@ pub fn discover_quack_control_targets(
                 if let Some(ref e) = ep {
                     seen_endpoints.push(e.to_lowercase());
                 }
+                let sess_creds = lookup_session_quack_creds(ep.as_deref(), Some(&db_name));
                 targets.push(QuackControlTarget {
                     label: format!("{} (quack)", db_name),
                     attached_alias: Some(db_name),
                     quack_endpoint: ep,
                     token_env: None,
-                    client_id: None,
-                    disable_ssl: false,
+                    fallback_token_env: None,
+                    inline_token: sess_creds.as_ref().map(|c| c.token.clone()),
+                    client_id: sess_creds.as_ref().and_then(|c| c.client_id.clone()),
+                    disable_ssl: sess_creds.as_ref().map(|c| c.disable_ssl).unwrap_or(false),
                 });
             }
         }
@@ -900,12 +971,22 @@ pub fn discover_quack_control_targets(
         for entry in &cfg.attachments {
             if entry.attach_type.eq_ignore_ascii_case("ducklake") {
                 if let Some(ep) = resolve_attachment_quack_endpoint(entry) {
-                    let disable_ssl =
-                        should_disable_quack_ssl(&ep, entry.insecure || entry.disable_ssl);
+                    let sess_creds = lookup_session_quack_creds(Some(&ep), Some(&entry.alias));
+                    let disable_ssl = should_disable_quack_ssl(
+                        &ep,
+                        entry.insecure
+                            || entry.disable_ssl
+                            || sess_creds.as_ref().map(|c| c.disable_ssl).unwrap_or(false),
+                    );
                     let token_env = entry
                         .admin_token_env
                         .clone()
                         .or_else(|| entry.token_env.clone());
+                    let fallback_token_env = if entry.admin_token_env.is_some() {
+                        entry.token_env.clone()
+                    } else {
+                        None
+                    };
                     let label = format!("{} (ducklake→quack)", entry.alias);
                     if !targets.iter().any(|t| t.label == label) {
                         targets.push(QuackControlTarget {
@@ -913,7 +994,12 @@ pub fn discover_quack_control_targets(
                             attached_alias: None,
                             quack_endpoint: Some(ep),
                             token_env,
-                            client_id: entry.client_id.clone(),
+                            fallback_token_env,
+                            inline_token: sess_creds.as_ref().map(|c| c.token.clone()),
+                            client_id: entry
+                                .client_id
+                                .clone()
+                                .or_else(|| sess_creds.and_then(|c| c.client_id)),
                             disable_ssl,
                         });
                     }
@@ -928,15 +1014,29 @@ pub fn discover_quack_control_targets(
                         .admin_token_env
                         .clone()
                         .or_else(|| entry.token_env.clone());
-                    existing.client_id = entry.client_id.clone();
+                    existing.fallback_token_env = if entry.admin_token_env.is_some() {
+                        entry.token_env.clone()
+                    } else {
+                        None
+                    };
+                    if entry.client_id.is_some() {
+                        existing.client_id = entry.client_id.clone();
+                    }
                     if let Some(ep) = resolve_attachment_quack_endpoint(entry) {
-                        existing.disable_ssl =
-                            should_disable_quack_ssl(&ep, entry.insecure || entry.disable_ssl);
+                        existing.disable_ssl = should_disable_quack_ssl(
+                            &ep,
+                            entry.insecure || entry.disable_ssl || existing.disable_ssl,
+                        );
                     }
                 } else if let Some(ep) = resolve_attachment_quack_endpoint(entry) {
                     if !seen_endpoints.contains(&ep.to_lowercase()) {
-                        let disable_ssl =
-                            should_disable_quack_ssl(&ep, entry.insecure || entry.disable_ssl);
+                        let sess_creds = lookup_session_quack_creds(Some(&ep), Some(&entry.alias));
+                        let disable_ssl = should_disable_quack_ssl(
+                            &ep,
+                            entry.insecure
+                                || entry.disable_ssl
+                                || sess_creds.as_ref().map(|c| c.disable_ssl).unwrap_or(false),
+                        );
                         targets.push(QuackControlTarget {
                             label: format!("{} (quack)", entry.alias),
                             attached_alias: None,
@@ -945,7 +1045,16 @@ pub fn discover_quack_control_targets(
                                 .admin_token_env
                                 .clone()
                                 .or_else(|| entry.token_env.clone()),
-                            client_id: entry.client_id.clone(),
+                            fallback_token_env: if entry.admin_token_env.is_some() {
+                                entry.token_env.clone()
+                            } else {
+                                None
+                            },
+                            inline_token: sess_creds.as_ref().map(|c| c.token.clone()),
+                            client_id: entry
+                                .client_id
+                                .clone()
+                                .or_else(|| sess_creds.and_then(|c| c.client_id)),
                             disable_ssl,
                         });
                     }
@@ -965,19 +1074,57 @@ pub fn discover_quack_control_targets(
                     .map(|e| e.eq_ignore_ascii_case(&ep))
                     .unwrap_or(false)
         }) {
-            let disable_ssl = should_disable_quack_ssl(&ep, false);
+            let sess_creds = lookup_session_quack_creds(Some(&ep), Some(&db_name));
+            let disable_ssl = should_disable_quack_ssl(
+                &ep,
+                sess_creds.as_ref().map(|c| c.disable_ssl).unwrap_or(false),
+            );
             targets.push(QuackControlTarget {
                 label,
                 attached_alias: None,
                 quack_endpoint: Some(ep),
                 token_env: Some("QUACK_TOKEN".to_string()),
-                client_id: None,
+                fallback_token_env: None,
+                inline_token: sess_creds.as_ref().map(|c| c.token.clone()),
+                client_id: sess_creds.and_then(|c| c.client_id),
                 disable_ssl,
             });
         }
     }
 
     targets
+}
+
+/// Resolves the effective Quack token for a `QuackControlTarget` following strict precedence:
+/// 1. `token_env` (e.g. `admin_token_env` or `token_env`)
+/// 2. `fallback_token_env` (`token_env` when `admin_token_env` is configured but unset)
+/// 3. `inline_token` (in-memory token from an ad-hoc `Ctrl+A` attach in this session)
+/// 4. Global `QUACK_TOKEN` / `DUCKDB_QUACK_TOKEN` fallback
+pub fn resolve_quack_control_token(
+    target: &QuackControlTarget,
+    project_dir: &Path,
+    env_profile: Option<&str>,
+) -> Option<String> {
+    target
+        .token_env
+        .as_deref()
+        .and_then(|var| resolve_workspace_env_var(project_dir, env_profile, var))
+        .or_else(|| {
+            target
+                .fallback_token_env
+                .as_deref()
+                .and_then(|var| resolve_workspace_env_var(project_dir, env_profile, var))
+        })
+        .or_else(|| {
+            target
+                .inline_token
+                .as_deref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        })
+        .or_else(|| resolve_workspace_env_var(project_dir, env_profile, "QUACK_TOKEN"))
+        .or_else(|| resolve_workspace_env_var(project_dir, env_profile, "DUCKDB_QUACK_TOKEN"))
 }
 
 /// Opens a transient on-demand Quack connection for a DuckLake-on-Quack (or non-directly-attached)
@@ -993,10 +1140,7 @@ pub fn open_quack_control_connection(
     let conn = open_duckdb_connection()?;
     load_quack_extension(&conn)?;
 
-    let token = target
-        .token_env
-        .as_deref()
-        .and_then(|var| resolve_workspace_env_var(project_dir, env_profile, var));
+    let token = resolve_quack_control_token(target, project_dir, env_profile);
 
     let mut opts = Vec::new();
     if should_disable_quack_ssl(endpoint, target.disable_ssl) {
@@ -1517,6 +1661,70 @@ secret = "plaintext_aws_secret"
             .query_row("SELECT count(*) FROM sales.orders;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cnt, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_quack_control_token_admin_fallback_and_session_handoff() {
+        let dir = std::env::temp_dir().join(format!(
+            "dp_ws_token_handoff_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".env"),
+            "DP_WS_FALLBACK_TOK=writer_or_admin_tok_1234\n",
+        )
+        .unwrap();
+
+        // 1. admin_token_env unset -> falls back cleanly to token_env (`fallback_token_env`)
+        let target_fallback = QuackControlTarget {
+            label: "hr (ducklake→quack)".to_string(),
+            attached_alias: None,
+            quack_endpoint: Some("quack:127.0.0.1:9491".to_string()),
+            token_env: Some("DP_WS_MISSING_ADMIN_TOK_999".to_string()),
+            fallback_token_env: Some("DP_WS_FALLBACK_TOK".to_string()),
+            inline_token: None,
+            client_id: None,
+            disable_ssl: true,
+        };
+        assert_eq!(
+            resolve_quack_control_token(&target_fallback, &dir, None).as_deref(),
+            Some("writer_or_admin_tok_1234")
+        );
+
+        // 2. Ad-hoc Ctrl+A session credential handoff -> resolves inline_token when env vars are unset
+        let ep = "quack:127.0.0.1:19499";
+        register_session_quack_creds(
+            Some(ep),
+            Some("adhoc_lake_19499"),
+            "adhoc_session_secret_5678",
+            Some("adhoc_session_secret_5678"),
+            true,
+        );
+        let looked_up = lookup_session_quack_creds(Some(ep), Some("adhoc_lake_19499"))
+            .expect("Expected ad-hoc session creds to be found");
+        assert_eq!(looked_up.token, "adhoc_session_secret_5678");
+        assert!(looked_up.disable_ssl);
+
+        let target_adhoc = QuackControlTarget {
+            label: "adhoc_lake_19499 (ducklake→quack)".to_string(),
+            attached_alias: None,
+            quack_endpoint: Some(ep.to_string()),
+            token_env: Some("DP_WS_MISSING_ADMIN_TOK_999".to_string()),
+            fallback_token_env: None,
+            inline_token: Some(looked_up.token),
+            client_id: looked_up.client_id,
+            disable_ssl: looked_up.disable_ssl,
+        };
+        assert_eq!(
+            resolve_quack_control_token(&target_adhoc, &dir, None).as_deref(),
+            Some("adhoc_session_secret_5678")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

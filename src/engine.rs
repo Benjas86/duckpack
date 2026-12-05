@@ -621,12 +621,178 @@ pub fn apply_quack_token_secret(
     Ok(resolved)
 }
 
+/// Guards against common remote-target typos (such as bare `127.0.0.1:9494` without `quack:`,
+/// or `quack.host:9494` with a dot instead of colon) that DuckDB would otherwise silently treat
+/// as a local filesystem filename.
+pub fn validate_target_db_uri(db: &str) -> Result<()> {
+    let trimmed = db.trim();
+    if trimmed.is_empty() || trimmed == ":memory:" {
+        return Ok(());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const KNOWN_SCHEMES: &[&str] = &[
+        "quack:",
+        "md:",
+        "motherduck:",
+        "mssql:",
+        "ducklake:",
+        "sqlite:",
+        "postgres:",
+        "postgresql:",
+        "mysql:",
+        "http://",
+        "https://",
+        "s3://",
+        "gs://",
+        "az://",
+        "abfss://",
+    ];
+    if KNOWN_SCHEMES.iter().any(|s| lower.starts_with(s)) {
+        return Ok(());
+    }
+
+    // Allow Windows drive paths like `C:\data\app.duckdb` or `D:/db.duckdb`
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return Ok(());
+    }
+
+    // Check both the full string and (if prefixed with a relative dir) its final path segment
+    // for typos like `quack.127.0.0.1:9494` or bare `127.0.0.1:9494` / `localhost:9494`.
+    let candidate = if !trimmed.contains('/') && !trimmed.contains('\\') {
+        trimmed
+    } else {
+        std::path::Path::new(trimmed)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(trimmed)
+    };
+    let cand_lower = candidate.to_ascii_lowercase();
+
+    if cand_lower.ends_with(".duckdb") || cand_lower.ends_with(".db") || cand_lower.ends_with(".ddb") {
+        return Ok(());
+    }
+
+    // 1. Catch `quack.<host>:<port>` (dot instead of colon)
+    if let Some(rest) = candidate
+        .strip_prefix("quack.")
+        .or_else(|| candidate.strip_prefix("QUACK."))
+    {
+        if rest.contains(':') || rest.eq_ignore_ascii_case("localhost") || rest.contains(".internal") || rest.contains(".local") {
+            anyhow::bail!(
+                "Invalid target database '{}': found 'quack.' (dot) instead of 'quack:' (colon).\n\
+                 Without the 'quack:' scheme, DuckDB would silently create a local file named '{}'.\n\
+                 Did you mean: db = \"quack:{}\" ?",
+                trimmed,
+                candidate,
+                rest
+            );
+        }
+    }
+
+    // 2. Catch bare `<host>:<port>` without `quack:` scheme (e.g. `127.0.0.1:9494`, `localhost:9494`, `host.corp.internal:9494`)
+    if let Some((host, port_str)) = candidate.rsplit_once(':') {
+        if !host.is_empty()
+            && !port_str.is_empty()
+            && port_str.bytes().all(|b| b.is_ascii_digit())
+            && port_str.parse::<u16>().map(|p| p > 0).unwrap_or(false)
+            && host.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'[' | b']' | b':')
+            })
+        {
+            anyhow::bail!(
+                "Invalid target database '{}': looks like a network host:port without a protocol prefix.\n\
+                 Without 'quack:', DuckDB would silently create a local file literally named '{}'.\n\
+                 Did you mean: db = \"quack:{}\" ?",
+                trimmed,
+                candidate,
+                candidate
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates that an explicitly requested `--env <profile>` actually exists in `duckpack.toml`
+/// and defines a target `db` (refusing to silently fall back to `local.duckdb`).
+pub fn validate_env_profile_target(
+    project_dir: &std::path::Path,
+    env_profile: &str,
+) -> Result<()> {
+    let toml_path = project_dir.join("duckpack.toml");
+    if !toml_path.exists() {
+        anyhow::bail!(
+            "Environment '--env {}' was requested, but no duckpack.toml was found in '{}'.\n\
+             Refusing to silently fall back to 'local.duckdb'.\n\
+             Pass --project-dir <dir> pointing to your DuckPack project, or commit duckpack.toml.",
+            env_profile,
+            project_dir.display()
+        );
+    }
+
+    let content = std::fs::read_to_string(&toml_path).with_context(|| {
+        format!(
+            "Failed to read '{}' while resolving '--env {}'",
+            toml_path.display(),
+            env_profile
+        )
+    })?;
+    let value: toml::Value = toml::from_str(&content).with_context(|| {
+        format!(
+            "Failed to parse '{}' while resolving '--env {}'",
+            toml_path.display(),
+            env_profile
+        )
+    })?;
+
+    let env_tbl = value
+        .get("env")
+        .and_then(|e| e.get(env_profile))
+        .or_else(|| value.get("target").and_then(|t| t.get(env_profile)))
+        .or_else(|| value.get("environments").and_then(|e| e.get(env_profile)));
+
+    let Some(env_tbl) = env_tbl else {
+        anyhow::bail!(
+            "Environment '--env {}' was requested, but [env.{}] is not defined in '{}'.\n\
+             Refusing to silently fall back to 'local.duckdb'.",
+            env_profile,
+            env_profile,
+            toml_path.display()
+        );
+    };
+
+    let env_cfg = parse_target_table(env_tbl);
+    let target_defaults = value
+        .get("target")
+        .map(parse_target_table)
+        .unwrap_or_default();
+
+    if env_cfg.db.is_none() && target_defaults.db.is_none() {
+        anyhow::bail!(
+            "Environment '--env {}' in '{}' has no target 'db' configured (and [target].db is unset).\n\
+             Refusing to silently fall back to 'local.duckdb'.\n\
+             Add `db = \"quack:host:port\"` (or a database path) under [env.{}], or pass --db explicitly.",
+            env_profile,
+            toml_path.display(),
+            env_profile
+        );
+    }
+
+    Ok(())
+}
+
 /// Connects to the target DuckDB database (local, motherduck remote, or quack remote).
 pub fn connect_target_db(
     db: &str,
     quack_token: Option<&str>,
     quack_disable_ssl: bool,
 ) -> Result<Connection> {
+    validate_target_db_uri(db)?;
     if db.starts_with("quack:") {
         let conn = open_duckdb_connection()
             .with_context(|| "Failed to open in-memory DB for remote ATTACH")?;
@@ -2992,5 +3158,90 @@ database = "FinanceDB"
             mssql_uri,
             "mssql://app:secret@sql.internal:1433/mydb?encrypt=true"
         );
+    }
+
+    #[test]
+    fn test_validate_target_db_uri_rejects_bare_host_port_and_quack_dot_typos() {
+        // Must reject bare host:port and quack.<host> typos
+        for bad in [
+            "127.0.0.1:9494",
+            "localhost:9494",
+            "host.corp.internal:9494",
+            "/tmp/stage/127.0.0.1:9494",
+            "quack.127.0.0.1:9494",
+            "quack.host.corp.internal:9494",
+            "quack.localhost",
+        ] {
+            let err = validate_target_db_uri(bad)
+                .expect_err(&format!("Expected '{}' to be rejected", bad));
+            assert!(
+                err.to_string().contains("quack:"),
+                "Error for '{}' should suggest quack: prefix, got: {}",
+                bad,
+                err
+            );
+        }
+
+        // Valid URIs and local/Windows paths must pass cleanly
+        for ok in [
+            ":memory:",
+            "local.duckdb",
+            "quack.duckdb",
+            "/tmp/my_app.duckdb",
+            "C:\\Users\\dev\\app.duckdb",
+            "D:/data/warehouse.duckdb",
+            "quack:127.0.0.1:9494",
+            "quack:host.corp.internal:9494",
+            "md:my_db",
+            "mssql:Server=127.0.0.1,1433;Database=app",
+            "ducklake:quack:127.0.0.1:9491",
+        ] {
+            validate_target_db_uri(ok)
+                .unwrap_or_else(|e| panic!("Expected '{}' to be accepted, got: {}", ok, e));
+        }
+    }
+
+    #[test]
+    fn test_validate_env_profile_target_refuses_silent_local_fallback() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "dp_env_guard_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        // 1. Missing duckpack.toml -> error
+        let err = validate_env_profile_target(&temp_dir, "prod").unwrap_err();
+        assert!(err.to_string().contains("no duckpack.toml"));
+
+        // 2. duckpack.toml exists, but [env.prod] missing -> error
+        std::fs::write(
+            temp_dir.join("duckpack.toml"),
+            "[target]\ndb = \"local.duckdb\"\n",
+        )
+        .unwrap();
+        let err = validate_env_profile_target(&temp_dir, "prod").unwrap_err();
+        assert!(err.to_string().contains("[env.prod] is not defined"));
+
+        // 3. [env.prod] exists with only [[env.prod.attach]] and no db -> error
+        std::fs::write(
+            temp_dir.join("duckpack.toml"),
+            "[env.prod]\n[[env.prod.attach]]\nalias = \"lake\"\ntype = \"ducklake\"\n",
+        )
+        .unwrap();
+        let err = validate_env_profile_target(&temp_dir, "prod").unwrap_err();
+        assert!(err.to_string().contains("no target 'db' configured"));
+
+        // 4. [env.prod] defines db -> passes!
+        std::fs::write(
+            temp_dir.join("duckpack.toml"),
+            "[env.prod]\ndb = \"quack:127.0.0.1:9494\"\n",
+        )
+        .unwrap();
+        validate_env_profile_target(&temp_dir, "prod").unwrap();
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

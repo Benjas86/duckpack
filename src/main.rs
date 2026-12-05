@@ -249,6 +249,10 @@ fn main() -> Result<()> {
         .subcommand_matches("explore")
         .and_then(|m| m.value_source("db"))
         == Some(clap::parser::ValueSource::CommandLine);
+    let active_subcmd_has_explicit_db = matches
+        .subcommand()
+        .and_then(|(_, sub_m)| sub_m.value_source("db"))
+        == Some(clap::parser::ValueSource::CommandLine);
     let mut cli = Cli::from_arg_matches(&matches)?;
 
     let default_dir = PathBuf::from(".");
@@ -271,8 +275,58 @@ fn main() -> Result<()> {
 
     // Apply target/env configuration overrides, defaults, and token resolution via unified TargetResolver
     match &mut cli.command {
-        Commands::Apply { db, quack_token, quack_disable_ssl, .. } |
-        Commands::Diff { db, quack_token, quack_disable_ssl, .. } |
+        Commands::Apply { db, quack_token, quack_disable_ssl, from, .. } => {
+            if let Some(env_name) = cli.env.as_deref() {
+                if from.is_none() && !active_subcmd_has_explicit_db {
+                    duckpack::engine::validate_env_profile_target(project_dir, env_name)?;
+                }
+            }
+            if quack_token.is_some() {
+                eprintln!("Tip: Passing authentication tokens via CLI flags can expose credentials in shell history. Consider storing your token in .env (QUACK_TOKEN) or duckpack.toml.");
+            }
+            let spec = TargetResolver::resolve(
+                project_dir,
+                cli.env.as_deref(),
+                Some(db.as_str()),
+                quack_token.as_deref(),
+                Some(*quack_disable_ssl),
+                None,
+            );
+            duckpack::engine::validate_target_db_uri(&spec.db)?;
+            let mut resolved_db = spec.db;
+            if !spec.is_quack && !spec.is_motherduck && !std::path::Path::new(&resolved_db).is_absolute() && project_dir != std::path::Path::new(".") {
+                resolved_db = project_dir.join(&resolved_db).to_string_lossy().to_string();
+            }
+            *db = resolved_db;
+            *quack_token = spec.token;
+            *quack_disable_ssl = spec.disable_ssl;
+        }
+        Commands::Diff { db, quack_token, quack_disable_ssl, .. } => {
+            if let Some(env_name) = cli.env.as_deref() {
+                if !active_subcmd_has_explicit_db {
+                    duckpack::engine::validate_env_profile_target(project_dir, env_name)?;
+                }
+            }
+            if quack_token.is_some() {
+                eprintln!("Tip: Passing authentication tokens via CLI flags can expose credentials in shell history. Consider storing your token in .env (QUACK_TOKEN) or duckpack.toml.");
+            }
+            let spec = TargetResolver::resolve(
+                project_dir,
+                cli.env.as_deref(),
+                Some(db.as_str()),
+                quack_token.as_deref(),
+                Some(*quack_disable_ssl),
+                None,
+            );
+            duckpack::engine::validate_target_db_uri(&spec.db)?;
+            let mut resolved_db = spec.db;
+            if !spec.is_quack && !spec.is_motherduck && !std::path::Path::new(&resolved_db).is_absolute() && project_dir != std::path::Path::new(".") {
+                resolved_db = project_dir.join(&resolved_db).to_string_lossy().to_string();
+            }
+            *db = resolved_db;
+            *quack_token = spec.token;
+            *quack_disable_ssl = spec.disable_ssl;
+        }
         Commands::Explore { db, quack_token, quack_disable_ssl, .. } => {
             if quack_token.is_some() {
                 eprintln!("Tip: Passing authentication tokens via CLI flags can expose credentials in shell history. Consider storing your token in .env (QUACK_TOKEN) or duckpack.toml.");
@@ -285,6 +339,7 @@ fn main() -> Result<()> {
                 Some(*quack_disable_ssl),
                 None,
             );
+            duckpack::engine::validate_target_db_uri(&spec.db)?;
             let mut resolved_db = spec.db;
             if !spec.is_quack && !spec.is_motherduck && !std::path::Path::new(&resolved_db).is_absolute() && project_dir != std::path::Path::new(".") {
                 resolved_db = project_dir.join(&resolved_db).to_string_lossy().to_string();
@@ -294,6 +349,11 @@ fn main() -> Result<()> {
             *quack_disable_ssl = spec.disable_ssl;
         }
         Commands::Deploy { db, .. } => {
+            if let Some(env_name) = cli.env.as_deref() {
+                if !active_subcmd_has_explicit_db {
+                    duckpack::engine::validate_env_profile_target(project_dir, env_name)?;
+                }
+            }
             let spec = TargetResolver::resolve(
                 project_dir,
                 cli.env.as_deref(),
@@ -302,6 +362,7 @@ fn main() -> Result<()> {
                 None,
                 None,
             );
+            duckpack::engine::validate_target_db_uri(&spec.db)?;
             let mut resolved_db = spec.db;
             if !spec.is_quack && !spec.is_motherduck && !std::path::Path::new(&resolved_db).is_absolute() && project_dir != std::path::Path::new(".") {
                 resolved_db = project_dir.join(&resolved_db).to_string_lossy().to_string();
@@ -344,6 +405,7 @@ fn main() -> Result<()> {
             }
 
             let configured_catalog = database.clone().or_else(|| resolve_project_catalog(project_dir, cli.env.as_deref()));
+            println!("Target: {}", duckpack::engine::redact_connection_credentials(db));
             let mut target_conn = connect_target_db(db, quack_token.as_deref(), *quack_disable_ssl)?;
             let _ = duckpack::workspace::apply_workspace_secrets(&target_conn, project_dir, cli.env.as_deref())?;
             let active_catalog = diff::validate_target_catalog_exec(&mut target_conn, configured_catalog.as_deref(), false)?;
@@ -367,12 +429,14 @@ fn main() -> Result<()> {
                         bundle_path.display()
                     );
                 }
+                println!("Target: {}", duckpack::engine::redact_connection_credentials(db));
                 let mut target_conn = connect_target_db(db, quack_token.as_deref(), *quack_disable_ssl)?;
-                let user_count = duckpack::rbac_bundle::deploy_quack_rbac_from_bundle(
+                let user_count = duckpack::rbac_bundle::deploy_quack_rbac_from_bundle_with_ssl(
                     &mut target_conn,
                     database.as_deref(),
                     bundle_path,
                     env_file.as_deref(),
+                    *quack_disable_ssl,
                 )?;
                 println!(
                     "🦆 DuckPack RBAC Bundle: Synced {} declarative user(s) from '{}' and activated Quack authentication/authorization hooks.",
@@ -388,12 +452,14 @@ fn main() -> Result<()> {
             }
 
             if *rbac_only {
+                println!("Target: {}", duckpack::engine::redact_connection_credentials(db));
                 let mut target_conn = connect_target_db(db, quack_token.as_deref(), *quack_disable_ssl)?;
                 let _ = duckpack::workspace::apply_workspace_secrets(&target_conn, project_dir, cli.env.as_deref())?;
-                let user_count = duckpack::quack_auth::deploy_quack_rbac_now(
+                let user_count = duckpack::quack_auth::deploy_quack_rbac_now_with_ssl(
                     &mut target_conn,
                     database.as_deref(),
                     project_dir,
+                    *quack_disable_ssl,
                 )?;
                 println!(
                     "🦆 DuckPack RBAC: Synced {} declarative user(s) and activated Quack authentication/authorization hooks.",
@@ -408,6 +474,7 @@ fn main() -> Result<()> {
                 } else {
                     resolve_project_catalogs(project_dir, cli.env.as_deref())
                 };
+                println!("Target: {}", duckpack::engine::redact_connection_credentials(db));
                 let mut target_conn = connect_target_db(db, quack_token.as_deref(), *quack_disable_ssl)?;
                 let _ = duckpack::workspace::apply_workspace_secrets(&target_conn, project_dir, cli.env.as_deref())?;
                 let report = apply_catalogs_with_executor(

@@ -857,9 +857,12 @@ pub fn compile_quack_auth_sql_with_options_opt(
     };
 
     // In `ducklake_mode`, block `writer` from mutating DuckLake catalog/schema DDL metadata tables
-    // (while permitting SELECT reads on them and DML on snapshot/data_file/delete_file/stats/inlined tables).
+    // (while permitting SELECT reads on them and DML on snapshot/data_file/delete_file/stats/inlined/
+    // data-file-mapping tables). Note: per the DuckLake spec, `ducklake_column_mapping` and
+    // `ducklake_name_mapping` are Data File Mapping tables written by `CALL ducklake_add_data_files(...)`
+    // on first external Parquet registration and must remain writable by `writer`.
     // Matches both unquoted (`main.ducklake_table(`) and double-quoted (`"main" . "ducklake_table"(`) forms.
-    const DUCKLAKE_DDL_TABLES: &str = "ducklake_schema|ducklake_schema_versions|ducklake_table|ducklake_column|ducklake_column_mapping|ducklake_name_mapping|ducklake_view|ducklake_metadata|ducklake_partition_info|ducklake_partition_column|ducklake_sort_info|ducklake_sort_expression|ducklake_macro|ducklake_macro_impl|ducklake_macro_parameters|ducklake_tag|ducklake_column_tag";
+    const DUCKLAKE_DDL_TABLES: &str = "ducklake_schema|ducklake_schema_versions|ducklake_table|ducklake_column|ducklake_view|ducklake_metadata|ducklake_partition_info|ducklake_partition_column|ducklake_sort_info|ducklake_sort_expression|ducklake_macro|ducklake_macro_impl|ducklake_macro_parameters|ducklake_tag|ducklake_column_tag";
     let writer_ducklake_ddl_rule = if config.ducklake_mode {
         format!(
             "AND NOT regexp_matches(p_sql, '\\b(insert(\\s+or\\s+(replace|ignore))?\\s+into|update|delete\\s+from|merge\\s+into)\\s+([a-z0-9_\"]+\\s*\\.\\s*)*(\"({DUCKLAKE_DDL_TABLES})\"|({DUCKLAKE_DDL_TABLES})\\b)')"
@@ -977,13 +980,17 @@ pub fn export_quack_rbac_bootstrap_script(
 /// Queries a live Quack server for:
 /// 1. The deploying connection's own `connection_id` (via `quack_connection_id('<qa>')`) and its
 ///    server-salted `client_id_hash` (used to bind `__duckpack_master` as `admin`).
-/// 2. Each configured user's exact server-salted `client_id_hash` by probing the Quack server via
-///    `quack_query(..., client_id = '<raw_client_id>')`.
+/// 2. Each configured user's exact server-salted `client_id_hash` via an admin-observed
+///    temporary `ATTACH ... AS _dp_cid_probe` + `quack_connection_id()` + admin
+///    `quack_active_connections()` lookup (so non-admin users never need permission to query
+///    `quack_active_connections()` during live hot-syncs), with `quack_query` and same-boot
+///    preservation fallbacks.
 fn harvest_quack_client_id_hashes_opt(
     target_exec: &mut dyn DbExecutor,
     qa: &str,
     config: &QuackAuthConfig,
     project_dir: Option<&Path>,
+    quack_disable_ssl: bool,
 ) -> (
     Option<String>,
     Option<String>,
@@ -1034,6 +1041,34 @@ fn harvest_quack_client_id_hashes_opt(
         None
     };
 
+    // 2b. Snapshot existing server-stored user hashes (used ONLY as a last-resort same-boot
+    //     fallback if live probing cannot connect AND the server salt has not rotated).
+    let mut existing_master_cid: Option<String> = None;
+    let mut existing_user_hashes: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    let existing_q = format!(
+        "SELECT username, token_sha256, lower(client_id_hash) FROM {}.query('SELECT username, token_sha256, lower(client_id_hash) AS client_id_hash FROM _duckpack_auth.quack_users')",
+        quoted_qa
+    );
+    if let Ok((_, rows)) = target_exec.query_rows(&existing_q) {
+        for r in rows {
+            if r.len() >= 3 {
+                let uname = r[0].trim();
+                let tok_h = r[1].trim().to_lowercase();
+                let cid_h = r[2].trim().to_lowercase();
+                if uname == "__duckpack_master" {
+                    if !cid_h.is_empty() && cid_h != "null" {
+                        existing_master_cid = Some(cid_h);
+                    }
+                } else if !uname.is_empty() && !cid_h.is_empty() && cid_h != "null" {
+                    existing_user_hashes.insert(uname.to_string(), (tok_h, cid_h));
+                }
+            }
+        }
+    }
+    let same_boot = master_client_id_hash.is_some()
+        && existing_master_cid.as_deref() == master_client_id_hash.as_deref();
+
     // 3. Look up the attached Quack server's URI so we can harvest each user's live salted client_id_hash
     let quack_uri = target_exec
         .query_rows(&format!(
@@ -1046,9 +1081,11 @@ fn harvest_quack_client_id_hashes_opt(
         .filter(|s| s.starts_with("quack:"));
 
     if let Some(uri) = quack_uri {
-        let disable_ssl = crate::engine::should_disable_quack_ssl(&uri, false);
+        let disable_ssl = crate::engine::should_disable_quack_ssl(&uri, quack_disable_ssl);
         let safe_uri = uri.replace('\'', "''");
         let ambient_master_token = crate::engine::resolve_quack_token(None, None);
+        const PROBE_ALIAS: &str = "_dp_cid_probe";
+
         for (idx, u) in config.users.iter().enumerate() {
             let Some(user_token) = resolve_user_token_opt(project_dir, &u.token_env) else {
                 continue;
@@ -1058,21 +1095,9 @@ fn harvest_quack_client_id_hashes_opt(
                 continue;
             }
             let safe_cid = raw_cid.replace('\'', "''");
-            let nonce = format!(
-                "__dp_probe_{}_{}",
-                idx,
-                std::process::id()
-            );
-            let inner_sql = format!(
-                "SELECT CAST(client_id_hash AS VARCHAR) AS client_id_hash FROM quack_active_connections() WHERE query LIKE '%{}%' LIMIT 1",
-                nonce
-            );
-            let safe_inner = inner_sql.replace('\'', "''");
 
-            // Try probing with explicit token so inline-token attaches (Ctrl+A, Workspace, Ctrl+U)
-            // without a matching session QUACK secret still harvest live server-salted hashes.
-            // Order: ambient master token (works on initial bootstrap before RBAC is active),
-            // user's own token (works post-RBAC deploy), then implicit session secret fallback.
+            // Order: ambient master token (authenticates via quack_check_token even for brand-new or
+            // disabled users), user's own token (works post-RBAC deploy), then implicit session secret.
             let mut candidate_tokens: Vec<Option<String>> = Vec::new();
             if let Some(ref mt) = ambient_master_token {
                 candidate_tokens.push(Some(mt.clone()));
@@ -1082,11 +1107,100 @@ fn harvest_quack_client_id_hashes_opt(
             }
             candidate_tokens.push(None);
 
-            // Never silently downgrade TLS to plaintext on a TLS endpoint (H3).
-            let ssl_modes: [bool; 1] = [disable_ssl];
-
             let mut probed: Option<String> = None;
-            'probe: for &ssl_off in &ssl_modes {
+
+            // Strategy 1 (Primary): Admin-observed ATTACH probe.
+            // `_dp_cid_probe` only executes CONNECTION_REQUEST (never queries `quack_active_connections()`),
+            // while the already-authenticated admin connection (`quoted_qa`) reads `client_id_hash` for
+            // `quack_connection_id('_dp_cid_probe')`. Works cleanly for non-admin & newly added users during
+            // live hot-syncs even when `_duckpack_quack_authorize` is already enforcing!
+            for tok_opt in &candidate_tokens {
+                let _ = target_exec.execute_batch(&format!("DETACH IF EXISTS {};", PROBE_ALIAS));
+                let attach_sql = if let Some(tok) = tok_opt {
+                    format!(
+                        "ATTACH '{}' AS {} (TOKEN '{}', CLIENT_ID '{}', DISABLE_SSL {});",
+                        safe_uri,
+                        PROBE_ALIAS,
+                        tok.replace('\'', "''"),
+                        safe_cid,
+                        disable_ssl
+                    )
+                } else {
+                    format!(
+                        "ATTACH '{}' AS {} (CLIENT_ID '{}', DISABLE_SSL {});",
+                        safe_uri, PROBE_ALIAS, safe_cid, disable_ssl
+                    )
+                };
+
+                if target_exec.execute_batch(&attach_sql).is_ok() {
+                    let mut probe_sid = target_exec
+                        .query_rows(&format!(
+                            "SELECT CAST(quack_connection_id('{}') AS VARCHAR)",
+                            PROBE_ALIAS
+                        ))
+                        .ok()
+                        .and_then(|(_, rows)| rows.into_iter().next())
+                        .and_then(|r| r.into_iter().next())
+                        .filter(|s| !s.is_empty() && s != "NULL");
+
+                    // If Quack opened the attachment lazily (no CONNECTION_REQUEST yet), trigger
+                    // a minimal probe query so CONNECTION_REQUEST registers the session & salted
+                    // client_id_hash even if PREPARE_REQUEST is rejected under default_role='none'.
+                    if probe_sid.is_none() {
+                        let _ = target_exec.query_rows(&format!(
+                            "SELECT * FROM {}.query('SELECT 1')",
+                            PROBE_ALIAS
+                        ));
+                        probe_sid = target_exec
+                            .query_rows(&format!(
+                                "SELECT CAST(quack_connection_id('{}') AS VARCHAR)",
+                                PROBE_ALIAS
+                            ))
+                            .ok()
+                            .and_then(|(_, rows)| rows.into_iter().next())
+                            .and_then(|r| r.into_iter().next())
+                            .filter(|s| !s.is_empty() && s != "NULL");
+                    }
+
+                    if let Some(psid) = probe_sid {
+                        let safe_psid = psid.replace('\'', "''");
+                        let lookup_sql = format!(
+                            "SELECT client_id_hash FROM {}.query('SELECT CAST(client_id_hash AS VARCHAR) AS client_id_hash FROM quack_active_connections() WHERE lower(CAST(connection_id AS VARCHAR)) = lower(''{}'') LIMIT 1')",
+                            quoted_qa, safe_psid
+                        );
+                        if let Ok((_, rows)) = target_exec.query_rows(&lookup_sql) {
+                            if let Some(h) = rows
+                                .into_iter()
+                                .next()
+                                .and_then(|r| r.into_iter().next())
+                                .filter(|s| !s.is_empty() && s != "NULL")
+                            {
+                                probed = Some(h.to_lowercase());
+                            }
+                        }
+                    }
+
+                    let _ =
+                        target_exec.execute_batch(&format!("DETACH IF EXISTS {};", PROBE_ALIAS));
+                    if probed.is_some() {
+                        break;
+                    }
+                } else {
+                    let _ =
+                        target_exec.execute_batch(&format!("DETACH IF EXISTS {};", PROBE_ALIAS));
+                }
+            }
+
+            // Strategy 2 (Fallback): Legacy quack_query self-probe (works on cold boot when
+            // `quack_nop_authorization` is active or for admin sessions if Strategy 1 failed).
+            if probed.is_none() {
+                let nonce = format!("__dp_probe_{}_{}", idx, std::process::id());
+                let inner_sql = format!(
+                    "SELECT CAST(client_id_hash AS VARCHAR) AS client_id_hash FROM quack_active_connections() WHERE query LIKE '%{}%' LIMIT 1",
+                    nonce
+                );
+                let safe_inner = inner_sql.replace('\'', "''");
+
                 for tok_opt in &candidate_tokens {
                     let probe_sql = if let Some(tok) = tok_opt {
                         format!(
@@ -1095,12 +1209,12 @@ fn harvest_quack_client_id_hashes_opt(
                             safe_inner,
                             tok.replace('\'', "''"),
                             safe_cid,
-                            ssl_off
+                            disable_ssl
                         )
                     } else {
                         format!(
                             "SELECT client_id_hash FROM quack_query('{}', '{}', client_id = '{}', disable_ssl = {})",
-                            safe_uri, safe_inner, safe_cid, ssl_off
+                            safe_uri, safe_inner, safe_cid, disable_ssl
                         )
                     };
                     if let Ok((_, rows)) = target_exec.query_rows(&probe_sql) {
@@ -1111,8 +1225,24 @@ fn harvest_quack_client_id_hashes_opt(
                             .filter(|s| !s.is_empty() && s != "NULL")
                         {
                             probed = Some(h.to_lowercase());
-                            break 'probe;
+                            break;
                         }
+                    }
+                }
+            }
+
+            // Strategy 3 (Last-resort same-boot preservation): if the server has NOT restarted
+            // since the previous RBAC sync, the user's token hasn't changed, and the stored hash
+            // is a real server-salted hash (not a broken raw sha256 fallback), preserve it.
+            if probed.is_none() && same_boot && u.client_id.is_none() {
+                let expected_tok_h = sha256_hex(&user_token);
+                let raw_cid_h = sha256_hex(raw_cid);
+                if let Some((stored_tok_h, stored_cid_h)) = existing_user_hashes.get(&u.username) {
+                    if *stored_tok_h == expected_tok_h
+                        && !stored_cid_h.is_empty()
+                        && *stored_cid_h != raw_cid_h
+                    {
+                        probed = Some(stored_cid_h.clone());
                     }
                 }
             }
@@ -1254,7 +1384,7 @@ pub fn append_quack_auth_diff_items(
 
     // Harvest the live Quack server's salted client_id_hash values for deployer & every user
     let (deploying_sid, master_cid_hash, live_hashes) = if let Some(ref qa) = q_alias {
-        harvest_quack_client_id_hashes_opt(target_exec, qa, &config, Some(project_dir))
+        harvest_quack_client_id_hashes_opt(target_exec, qa, &config, Some(project_dir), false)
     } else {
         (None, None, std::collections::HashMap::new())
     };
@@ -1764,15 +1894,46 @@ pub fn deploy_quack_rbac_from_config(
     config: &QuackAuthConfig,
     project_dir: Option<&Path>,
 ) -> Result<usize> {
+    deploy_quack_rbac_from_config_with_ssl(exec, quack_alias, config, project_dir, false)
+}
+
+/// Same as `deploy_quack_rbac_from_config`, forwarding an explicit `--insecure` / `disable_ssl` flag
+/// so admin-observed `client_id_hash` probes honor `DISABLE_SSL` on non-localhost Quack URIs.
+pub fn deploy_quack_rbac_from_config_with_ssl(
+    exec: &mut dyn DbExecutor,
+    quack_alias: Option<&str>,
+    config: &QuackAuthConfig,
+    project_dir: Option<&Path>,
+    quack_disable_ssl: bool,
+) -> Result<usize> {
     let resolved_users = validate_quack_auth_config_opt(config, project_dir)?;
     let qa_opt = crate::diff::find_any_quack_alias(exec, quack_alias);
     let is_quack = qa_opt.is_some();
 
     let (deploying_sid, master_cid_hash, live_hashes) = if let Some(ref qa) = qa_opt {
-        harvest_quack_client_id_hashes_opt(exec, qa, config, project_dir)
+        harvest_quack_client_id_hashes_opt(exec, qa, config, project_dir, quack_disable_ssl)
     } else {
         (None, None, std::collections::HashMap::new())
     };
+
+    if is_quack && config.enabled {
+        let missing: Vec<&str> = resolved_users
+            .iter()
+            .filter(|(u, _, _)| !live_hashes.contains_key(&u.username))
+            .map(|(u, _, _)| u.username.as_str())
+            .collect();
+        if !missing.is_empty() {
+            anyhow::bail!(
+                "Failed to harvest live server-salted client_id_hash from Quack server for user(s): {}.\n\
+                 Refusing to write raw sha256 fallback hashes (which will not match quack_active_connections().client_id_hash and would silently downgrade those users to default_role='{}').\n\
+                 Troubleshooting:\n\
+                   • Ensure the deploying connection has admin privileges (or the bootstrap QUACK_TOKEN is set).\n\
+                   • If connecting over plain HTTP to a non-localhost Quack host, pass --insecure (or insecure = true in duckpack.toml).",
+                missing.join(", "),
+                config.default_role.as_str()
+            );
+        }
+    }
 
     let compiled_sql = compile_quack_auth_sql_with_options_opt(
         config,
@@ -1839,13 +2000,29 @@ pub fn deploy_quack_rbac_now(
     quack_alias: Option<&str>,
     project_dir: &Path,
 ) -> Result<usize> {
+    deploy_quack_rbac_now_with_ssl(exec, quack_alias, project_dir, false)
+}
+
+/// Same as `deploy_quack_rbac_now`, forwarding an explicit `--insecure` / `disable_ssl` flag.
+pub fn deploy_quack_rbac_now_with_ssl(
+    exec: &mut dyn DbExecutor,
+    quack_alias: Option<&str>,
+    project_dir: &Path,
+    quack_disable_ssl: bool,
+) -> Result<usize> {
     let config = load_quack_auth_config(project_dir).ok_or_else(|| {
         anyhow::anyhow!(
             "No [quack_auth] section found in {}/duckpack.toml.",
             project_dir.display()
         )
     })?;
-    deploy_quack_rbac_from_config(exec, quack_alias, &config, Some(project_dir))
+    deploy_quack_rbac_from_config_with_ssl(
+        exec,
+        quack_alias,
+        &config,
+        Some(project_dir),
+        quack_disable_ssl,
+    )
 }
 
 /// Generates an executable, idempotent post-start shell script (`scripts/quack_rbac_post_start.sh`)
@@ -2546,6 +2723,298 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bob_role, "reader");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_ducklake_writer_allows_data_file_mapping_tables_and_blocks_schema_ddl() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "dp_quack_mapping_tables_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        std::fs::write(
+            temp_dir.join(".env"),
+            "QUACK_MAP_ADMIN=admin_secret_9999\nQUACK_MAP_WRITER=writer_secret_8888\n",
+        )
+        .unwrap();
+
+        let cfg = QuackAuthConfig {
+            enabled: true,
+            ducklake_mode: true,
+            default_role: QuackRole::None,
+            writer_allow_temp_tables: true,
+            reader_allow_explain_describe: true,
+            allow_copy: false,
+            allow_insecure_client_id: false,
+            users: vec![
+                QuackAuthUser {
+                    username: "alice".to_string(),
+                    role: QuackRole::Admin,
+                    token_env: "QUACK_MAP_ADMIN".to_string(),
+                    client_id: None,
+                    enabled: true,
+                },
+                QuackAuthUser {
+                    username: "bob".to_string(),
+                    role: QuackRole::Writer,
+                    token_env: "QUACK_MAP_WRITER".to_string(),
+                    client_id: None,
+                    enabled: true,
+                },
+            ],
+        };
+
+        let sql = compile_quack_auth_sql(&cfg, &temp_dir, Some("sid_admin"), false).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&sql).unwrap();
+        conn.execute_batch(
+            "INSERT INTO _duckpack_auth.quack_sessions (sid, username, role, revoked) VALUES ('sid_w', 'bob', 'writer', false);",
+        )
+        .unwrap();
+
+        let check = |q: &str| -> bool {
+            conn.query_row("SELECT _duckpack_auth.authorize('sid_w', ?);", [q], |r| r.get(0))
+                .unwrap()
+        };
+
+        // DuckLake `CALL ducklake_add_data_files(...)` writes mapping rows on first external Parquet load
+        assert!(
+            check("INSERT INTO ducklake_column_mapping (mapping_id, table_id, type) VALUES (1, 10, 'map_by_name');"),
+            "Writer MUST be allowed to INSERT into ducklake_column_mapping"
+        );
+        assert!(
+            check("INSERT INTO main.ducklake_name_mapping (mapping_id, column_id, source_name, target_field_id, parent_column, is_partition) VALUES (1, 1, 'id', 1, NULL, false);"),
+            "Writer MUST be allowed to INSERT into ducklake_name_mapping"
+        );
+        assert!(
+            check("BEGIN TRANSACTION; INSERT INTO \"main\".\"ducklake_column_mapping\" VALUES (1, 10, 'map_by_name'); INSERT INTO \"main\".\"ducklake_name_mapping\" VALUES (1, 1, 'id', 1, NULL, false); INSERT INTO ducklake_data_file VALUES (1, 10, 2, NULL, 1, 's3://b/a.parquet', false, 'parquet', 100, 1024, 64, 0, NULL, NULL, 1, NULL); COMMIT;"),
+            "Writer MUST be allowed to execute DuckLake add_data_files batch touching mapping tables"
+        );
+
+        // True catalog/schema DDL tables MUST remain strictly blocked for writer
+        assert!(!check("INSERT INTO ducklake_table VALUES (1);"));
+        assert!(!check("INSERT INTO ducklake_column VALUES (1);"));
+        assert!(!check("INSERT INTO ducklake_schema VALUES (1);"));
+        assert!(!check("UPDATE ducklake_metadata SET value = 'x';"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_admin_observed_attach_probe_harvests_non_admin_salted_hashes_and_refuses_raw_fallback() {
+        struct MockQuackHotSyncExec {
+            allow_attach_probe: bool,
+            active_probe_cid: Option<String>,
+            active_probe_sid: Option<String>,
+            deployed_sql: Vec<String>,
+            detached_count: usize,
+        }
+
+        impl MockQuackHotSyncExec {
+            fn salted_hash(cid: &str) -> String {
+                // Simulates DuckDB Quack server per-boot salted hash (distinct from raw sha256(cid))
+                sha256_hex(&format!("boot_salt_v2::{}", cid))
+            }
+        }
+
+        impl DbExecutor for MockQuackHotSyncExec {
+            fn execute(&mut self, sql: &str) -> Result<()> {
+                self.execute_batch(sql)
+            }
+
+            fn execute_batch(&mut self, sql: &str) -> Result<()> {
+                let trimmed = sql.trim();
+                if trimmed.starts_with("DETACH IF EXISTS _dp_cid_probe") {
+                    self.active_probe_cid = None;
+                    self.active_probe_sid = None;
+                    self.detached_count += 1;
+                    return Ok(());
+                }
+                if trimmed.starts_with("ATTACH 'quack:127.0.0.1:9494' AS _dp_cid_probe") {
+                    if !self.allow_attach_probe {
+                        anyhow::bail!("Mock ATTACH probe rejected");
+                    }
+                    // Extract CLIENT_ID '...'
+                    if let Some(idx) = trimmed.find("CLIENT_ID '") {
+                        let rest = &trimmed[idx + "CLIENT_ID '".len()..];
+                        if let Some(end) = rest.find('\'') {
+                            let cid = rest[..end].to_string();
+                            self.active_probe_sid = Some(format!("probe_sid_{}", cid.len()));
+                            self.active_probe_cid = Some(cid);
+                            return Ok(());
+                        }
+                    }
+                    anyhow::bail!("Missing CLIENT_ID in probe ATTACH");
+                }
+                if trimmed.contains("_duckpack_auth.quack_users") || trimmed.starts_with("CALL ") {
+                    self.deployed_sql.push(trimmed.to_string());
+                    return Ok(());
+                }
+                Ok(())
+            }
+
+            fn query_rows(&mut self, sql: &str) -> Result<(Vec<String>, Vec<Vec<String>>)> {
+                let s = sql.trim();
+                if s.contains("FROM duckdb_databases()") && s.contains("SELECT path") {
+                    return Ok((
+                        vec!["path".to_string()],
+                        vec![vec!["quack:127.0.0.1:9494".to_string()]],
+                    ));
+                }
+                if s.contains("FROM duckdb_databases()") {
+                    return Ok((
+                        vec!["database_name".to_string(), "path".to_string(), "type".to_string()],
+                        vec![vec![
+                            "target_db".to_string(),
+                            "quack:127.0.0.1:9494".to_string(),
+                            "quack".to_string(),
+                        ]],
+                    ));
+                }
+                if s.contains("quack_connection_id('target_db')") {
+                    return Ok((
+                        vec!["sid".to_string()],
+                        vec![vec!["admin_sid_001".to_string()]],
+                    ));
+                }
+                if s.contains("quack_connection_id('_dp_cid_probe')") {
+                    if let Some(ref psid) = self.active_probe_sid {
+                        return Ok((vec!["sid".to_string()], vec![vec![psid.clone()]]));
+                    }
+                    anyhow::bail!("No active probe attachment");
+                }
+                // Admin connection querying quack_active_connections() for admin OR probe sid
+                if s.contains("\"target_db\".query(") && s.contains("quack_active_connections()") {
+                    if s.contains("admin_sid_001") {
+                        return Ok((
+                            vec!["client_id_hash".to_string()],
+                            vec![vec![Self::salted_hash("master_admin_tok")]],
+                        ));
+                    }
+                    if let (Some(psid), Some(pcid)) =
+                        (&self.active_probe_sid, &self.active_probe_cid)
+                    {
+                        if s.contains(psid) {
+                            return Ok((
+                                vec!["client_id_hash".to_string()],
+                                vec![vec![Self::salted_hash(pcid)]],
+                            ));
+                        }
+                    }
+                    return Ok((vec!["client_id_hash".to_string()], vec![]));
+                }
+                // Legacy quack_query self-probe: simulate active RBAC blocking non-admin probes!
+                if s.contains("quack_query(") {
+                    anyhow::bail!("Authorization failed");
+                }
+                Ok((vec![], vec![]))
+            }
+        }
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "dp_quack_hotsync_probe_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        std::fs::write(
+            temp_dir.join(".env"),
+            "DP_HS_ADMIN=admin_tok_111111\nDP_HS_WRITER=writer_tok_22222222\n",
+        )
+        .unwrap();
+
+        let cfg = QuackAuthConfig {
+            enabled: true,
+            ducklake_mode: true,
+            default_role: QuackRole::Reader,
+            writer_allow_temp_tables: true,
+            reader_allow_explain_describe: true,
+            allow_copy: false,
+            allow_insecure_client_id: false,
+            users: vec![
+                QuackAuthUser {
+                    username: "alice".to_string(),
+                    role: QuackRole::Admin,
+                    token_env: "DP_HS_ADMIN".to_string(),
+                    client_id: None,
+                    enabled: true,
+                },
+                QuackAuthUser {
+                    username: "bob_writer".to_string(),
+                    role: QuackRole::Writer,
+                    token_env: "DP_HS_WRITER".to_string(),
+                    client_id: None,
+                    enabled: true,
+                },
+            ],
+        };
+
+        // 1. Even when legacy quack_query self-probes fail with "Authorization failed" (active RBAC),
+        //    admin-observed ATTACH probe harvests the exact server-salted H_salt(w) for bob_writer!
+        let mut mock_ok = MockQuackHotSyncExec {
+            allow_attach_probe: true,
+            active_probe_cid: None,
+            active_probe_sid: None,
+            deployed_sql: Vec::new(),
+            detached_count: 0,
+        };
+        let count = deploy_quack_rbac_from_config_with_ssl(
+            &mut mock_ok,
+            Some("target_db"),
+            &cfg,
+            Some(&temp_dir),
+            true,
+        )
+        .expect("Hot-sync must succeed via admin-observed ATTACH probe");
+        assert_eq!(count, 2);
+        assert!(mock_ok.detached_count >= 2, "Probe attachment must be detached after use");
+
+        let expected_writer_salted = MockQuackHotSyncExec::salted_hash("writer_tok_22222222");
+        let raw_writer_sha = sha256_hex("writer_tok_22222222");
+        assert_ne!(expected_writer_salted, raw_writer_sha);
+        let joined_sql = mock_ok.deployed_sql.join("\n");
+        assert!(
+            joined_sql.contains(&expected_writer_salted),
+            "Deployed SQL MUST store server-salted H_salt(w) for writer"
+        );
+        assert!(
+            !joined_sql.contains(&format!("'{}', '{}', true", raw_writer_sha, raw_writer_sha)),
+            "Deployed SQL must NOT store raw sha256(w) as writer client_id_hash"
+        );
+
+        // 2. If harvesting fails completely on a live Quack server, deploy MUST refuse to write
+        //    broken raw sha256 fallback hashes!
+        let mut mock_fail = MockQuackHotSyncExec {
+            allow_attach_probe: false,
+            active_probe_cid: None,
+            active_probe_sid: None,
+            deployed_sql: Vec::new(),
+            detached_count: 0,
+        };
+        let err = deploy_quack_rbac_from_config_with_ssl(
+            &mut mock_fail,
+            Some("target_db"),
+            &cfg,
+            Some(&temp_dir),
+            true,
+        )
+        .expect_err("Deploy MUST fail loudly instead of silently writing raw sha256 fallback");
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("bob_writer") && err_msg.contains("client_id_hash"),
+            "Unexpected error message: {err_msg}"
+        );
+        assert!(
+            mock_fail.deployed_sql.is_empty(),
+            "Must NOT execute any partial RBAC DDL when harvesting failed"
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

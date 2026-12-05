@@ -4,8 +4,8 @@ use std::path::Path;
 
 use crate::engine::DbExecutor;
 use crate::quack_auth::{
-    deploy_quack_rbac_from_config, load_quack_auth_config, validate_safe_username, QuackAuthConfig,
-    QuackAuthUser, QuackRole,
+    deploy_quack_rbac_from_config_with_ssl, load_quack_auth_config, validate_safe_username,
+    QuackAuthConfig, QuackAuthUser, QuackRole,
 };
 
 const RBAC_BUNDLE_VERSION: i32 = 1;
@@ -278,11 +278,22 @@ pub fn deploy_quack_rbac_from_bundle(
     bundle_path: &Path,
     env_file: Option<&Path>,
 ) -> Result<usize> {
+    deploy_quack_rbac_from_bundle_with_ssl(exec, quack_alias, bundle_path, env_file, false)
+}
+
+/// Same as `deploy_quack_rbac_from_bundle`, forwarding an explicit `--insecure` / `disable_ssl` flag.
+pub fn deploy_quack_rbac_from_bundle_with_ssl(
+    exec: &mut dyn DbExecutor,
+    quack_alias: Option<&str>,
+    bundle_path: &Path,
+    env_file: Option<&Path>,
+    quack_disable_ssl: bool,
+) -> Result<usize> {
     if let Some(ef) = env_file {
         load_env_file_override(ef)?;
     }
     let config = load_rbac_bundle(bundle_path)?;
-    deploy_quack_rbac_from_config(exec, quack_alias, &config, None)
+    deploy_quack_rbac_from_config_with_ssl(exec, quack_alias, &config, None, quack_disable_ssl)
 }
 
 #[cfg(test)]

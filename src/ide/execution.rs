@@ -306,9 +306,13 @@ pub(crate) fn execute_ide_query(
             }
             Err(e) => {
                 let err_str = redact_connection_credentials(&e.to_string());
-                handle_sql_error_position(&mut active_tab.textarea, &err_str);
-                let diag = diagnose_remote_credential_error(&err_str, is_remote_db);
-                status_msg = format!("Execution Error: {}{}", err_str, diag);
+                if err_str.contains("INTERRUPT Error") || err_str.contains("Interrupted!") {
+                    status_msg = "Query cancelled by user.".to_string();
+                } else {
+                    handle_sql_error_position(&mut active_tab.textarea, &err_str);
+                    let diag = diagnose_remote_credential_error(&err_str, is_remote_db);
+                    status_msg = format!("Execution Error: {}{}", err_str, diag);
+                }
             }
         }
     } else {
@@ -373,9 +377,13 @@ pub(crate) fn execute_ide_query(
                     }
                     Err(e) => {
                         let err_str = redact_connection_credentials(&e.to_string());
-                        handle_sql_error_position(&mut active_tab.textarea, &err_str);
-                        let diag = diagnose_remote_credential_error(&err_str, is_remote_db);
-                        status_msg = format!("Execution Error: {}{}", err_str, diag);
+                        if err_str.contains("INTERRUPT Error") || err_str.contains("Interrupted!") {
+                            status_msg = "Query cancelled by user.".to_string();
+                        } else {
+                            handle_sql_error_position(&mut active_tab.textarea, &err_str);
+                            let diag = diagnose_remote_credential_error(&err_str, is_remote_db);
+                            status_msg = format!("Execution Error: {}{}", err_str, diag);
+                        }
                     }
                 }
             }
@@ -383,6 +391,8 @@ pub(crate) fn execute_ide_query(
                 let mut executed_remote_fallback = false;
                 let mut fallback_status = String::new();
                 let local_err_str = e.to_string();
+                let is_interrupted = local_err_str.contains("INTERRUPT Error")
+                    || local_err_str.contains("Interrupted!");
                 let is_syntax_error = local_err_str.contains("syntax error at or near");
                 let lower_q = query_to_execute.to_lowercase();
                 let is_temp_mutation = lower_q.contains("temp table")
@@ -390,7 +400,12 @@ pub(crate) fn execute_ide_query(
                     || lower_q.contains("temp view")
                     || lower_q.contains("temporary view");
 
-                if is_quack && !is_explicit_remote && !is_syntax_error && !is_temp_mutation {
+                if is_quack
+                    && !is_explicit_remote
+                    && !is_interrupted
+                    && !is_syntax_error
+                    && !is_temp_mutation
+                {
                     let clean_query = query_to_execute
                         .trim()
                         .strip_suffix(';')
@@ -462,6 +477,8 @@ pub(crate) fn execute_ide_query(
 
                 status_msg = if executed_remote_fallback {
                     fallback_status
+                } else if is_interrupted {
+                    "Query cancelled by user.".to_string()
                 } else {
                     let err_str = redact_connection_credentials(&local_err_str);
                     handle_sql_error_position(&mut active_tab.textarea, &err_str);
