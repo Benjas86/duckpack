@@ -43,14 +43,188 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, BorderType, Borders, List, ListItem, ListState, Padding, Paragraph, Row, Table,
-        Tabs, Wrap,
+        Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Row,
+        Table, Tabs, Wrap,
     },
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 #[cfg(test)]
 use tui_textarea::TextArea;
+
+const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// Formats the animated spinner headline for a frame index, label, and elapsed duration.
+pub(crate) fn format_loading_spinner_line(
+    frame_idx: usize,
+    label: &str,
+    elapsed: Duration,
+    cancelling: bool,
+) -> String {
+    let frame = SPINNER_FRAMES[frame_idx % SPINNER_FRAMES.len()];
+    let secs = elapsed.as_secs_f64();
+    if cancelling {
+        format!("{} Cancelling {}... ({:.1}s)", frame, label.to_lowercase(), secs)
+    } else {
+        format!("{} {}... ({:.1}s)", frame, label, secs)
+    }
+}
+
+/// Computes a centered floating modal rect clamped safely within `bounds`.
+pub(crate) fn centered_loading_rect(bounds: Rect, max_width: u16, height: u16) -> Rect {
+    let w = max_width.min(bounds.width.saturating_sub(2)).max(1);
+    let h = height.min(bounds.height).max(1);
+    let x = bounds.x + bounds.width.saturating_sub(w) / 2;
+    let y = bounds.y + bounds.height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
+}
+
+/// Runs a potentially slow synchronous operation on the caller thread (preserving `&Connection`,
+/// temp tables, and active session state) while a scoped background UI thread animates a
+/// non-flickering braille spinner + live elapsed timer over the frozen Ratatui frame after a
+/// 120ms grace delay. When `interrupt_handle` is provided, pressing `Esc` or `Ctrl+C` interrupts
+/// the running DuckDB query immediately.
+fn run_with_loading_overlay<T, F>(
+    terminal: &mut Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    results_rect: Rect,
+    status_rect: Rect,
+    label: &str,
+    interrupt_handle: Option<Arc<duckdb::InterruptHandle>>,
+    op: F,
+) -> T
+where
+    F: FnOnce() -> T,
+{
+    let base_buf = terminal.current_buffer_mut().clone();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_ui = Arc::clone(&done);
+    let label_owned = label.to_string();
+    let can_cancel = interrupt_handle.is_some();
+
+    std::thread::scope(|s| {
+        let ui_handle = s.spawn(move || {
+            let started = Instant::now();
+            let grace = Duration::from_millis(120);
+            let tick = Duration::from_millis(80);
+            let mut frame_idx: usize = 0;
+            let mut cancelling = false;
+
+            while !done_ui.load(Ordering::Acquire) {
+                if event::poll(tick).unwrap_or(false) {
+                    if let Ok(ev) = event::read() {
+                        if let Event::Key(key) = ev {
+                            let is_cancel = key.code == KeyCode::Esc
+                                || (key.code == KeyCode::Char('c')
+                                    && key.modifiers.contains(KeyModifiers::CONTROL));
+                            if is_cancel && !cancelling {
+                                if let Some(ref handle) = interrupt_handle {
+                                    handle.interrupt();
+                                    cancelling = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if done_ui.load(Ordering::Acquire) {
+                    break;
+                }
+
+                let elapsed = started.elapsed();
+                if elapsed < grace {
+                    continue;
+                }
+
+                let headline =
+                    format_loading_spinner_line(frame_idx, &label_owned, elapsed, cancelling);
+                let hint = if cancelling {
+                    "Interrupt sent — waiting for engine to unwind..."
+                } else if can_cancel {
+                    "Press Esc or Ctrl+C to cancel"
+                } else {
+                    "Please wait..."
+                };
+                let accent = if cancelling {
+                    Color::Yellow
+                } else {
+                    Color::Cyan
+                };
+
+                let _ = terminal.draw(|f| {
+                    let dst = f.buffer_mut();
+                    if dst.area == base_buf.area {
+                        *dst = base_buf.clone();
+                    }
+
+                    // 1. Floating loading badge centered in Results pane (or viewport if collapsed)
+                    let overlay_bounds = if results_rect.width >= 30 && results_rect.height >= 5 {
+                        results_rect
+                    } else {
+                        f.area()
+                    };
+                    if overlay_bounds.width >= 26 && overlay_bounds.height >= 4 {
+                        let card = centered_loading_rect(overlay_bounds, 54, 4);
+                        f.render_widget(Clear, card);
+                        let card_block = Block::default()
+                            .borders(Borders::ALL)
+                            .border_type(BorderType::Rounded)
+                            .border_style(Style::default().fg(accent).add_modifier(Modifier::BOLD))
+                            .style(Style::default().bg(Color::Rgb(20, 24, 34)));
+                        let card_text = vec![
+                            Line::from(Span::styled(
+                                headline.as_str(),
+                                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+                            )),
+                            Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray))),
+                        ];
+                        let card_para = Paragraph::new(card_text)
+                            .block(card_block)
+                            .alignment(Alignment::Center);
+                        f.render_widget(card_para, card);
+                    }
+
+                    // 2. Live animated Status bar so progress is always visible
+                    if status_rect.width >= 10 && status_rect.height >= 3 {
+                        f.render_widget(Clear, status_rect);
+                        let status_block = Block::default()
+                            .borders(Borders::ALL)
+                            .border_type(BorderType::Rounded)
+                            .padding(Padding::horizontal(1))
+                            .border_style(Style::default().fg(accent).add_modifier(Modifier::BOLD))
+                            .title(
+                                Line::from(if cancelling {
+                                    " Status [Cancelling...] "
+                                } else {
+                                    " Status [Busy] "
+                                })
+                                .style(Style::default().fg(accent).add_modifier(Modifier::BOLD)),
+                            );
+                        let status_line = if can_cancel && !cancelling {
+                            format!("{}  •  Esc / Ctrl+C to cancel", headline)
+                        } else {
+                            headline.clone()
+                        };
+                        let status_para = Paragraph::new(status_line)
+                            .block(status_block)
+                            .style(Style::default().fg(Color::White))
+                            .wrap(Wrap { trim: false });
+                        f.render_widget(status_para, status_rect);
+                    }
+                });
+
+                frame_idx = frame_idx.wrapping_add(1);
+            }
+        });
+
+        let result = op();
+        done.store(true, Ordering::Release);
+        let _ = ui_handle.join();
+        result
+    })
+}
 
 /// Helper to open or focus a file path in the tab bar, reusing an empty untitled tab if available.
 fn open_or_focus_file_in_tabs(
@@ -2408,16 +2582,31 @@ pub fn run_ide_loop_with_workspace(
 
         if execute_query || trigger_pagination.is_some() {
             let active_tab = &mut tabs[active_tab_index];
-            if let Some(outcome) = execution::execute_ide_query(
-                conn,
-                active_tab,
-                &mut meta,
-                &queries_dir,
-                db_path,
-                is_quack,
-                is_remote_db,
-                quack_disable_ssl,
-                trigger_pagination,
+            let busy_label = if trigger_pagination.is_some() {
+                "Fetching page"
+            } else {
+                "Running query"
+            };
+            let interrupt_handle = conn.interrupt_handle();
+            if let Some(outcome) = run_with_loading_overlay(
+                terminal,
+                current_results_rect,
+                current_status_rect,
+                busy_label,
+                Some(interrupt_handle),
+                || {
+                    execution::execute_ide_query(
+                        conn,
+                        active_tab,
+                        &mut meta,
+                        &queries_dir,
+                        db_path,
+                        is_quack,
+                        is_remote_db,
+                        quack_disable_ssl,
+                        trigger_pagination,
+                    )
+                },
             ) {
                 status_msg = outcome.status_msg;
                 if outcome.trigger_explorer_refresh {
@@ -2435,30 +2624,42 @@ pub fn run_ide_loop_with_workspace(
                 explorer_items =
                     rebuild_project_nodes(project_dir, &expanded_project_groups, &git_status);
             } else {
-                meta = load_explorer_metadata(conn, project_dir, is_quack);
+                let (loaded_meta, built_items) = run_with_loading_overlay(
+                    terminal,
+                    current_results_rect,
+                    current_status_rect,
+                    "Refreshing catalog",
+                    None,
+                    || {
+                        let m = load_explorer_metadata(conn, project_dir, is_quack);
+                        if !m.queries.is_empty() {
+                            expanded_groups.insert("Queries".to_string());
+                        }
+                        if m.databases.len() > 1 {
+                            for db in &m.databases {
+                                if db.is_active {
+                                    expanded_groups.insert(format!("db:{}", db.name));
+                                    expanded_groups.insert(format!("{}:Tables", db.name));
+                                }
+                            }
+                        } else {
+                            expanded_groups.insert("Tables".to_string());
+                        }
+                        let items = build_db_explorer_items(
+                            &m,
+                            &expanded_groups,
+                            &expanded_tables,
+                            conn,
+                            is_quack,
+                            &failed_attachments,
+                        );
+                        (m, items)
+                    },
+                );
+                meta = loaded_meta;
                 dictionary = meta.dictionary.clone();
                 autocomplete_matches.clear();
-                if !meta.queries.is_empty() {
-                    expanded_groups.insert("Queries".to_string());
-                }
-                if meta.databases.len() > 1 {
-                    for db in &meta.databases {
-                        if db.is_active {
-                            expanded_groups.insert(format!("db:{}", db.name));
-                            expanded_groups.insert(format!("{}:Tables", db.name));
-                        }
-                    }
-                } else {
-                    expanded_groups.insert("Tables".to_string());
-                }
-                explorer_items = build_db_explorer_items(
-                    &meta,
-                    &expanded_groups,
-                    &expanded_tables,
-                    conn,
-                    is_quack,
-                    &failed_attachments,
-                );
+                explorer_items = built_items;
             }
             if let Some(sel) = prev_selected {
                 explorer_state.select(Some(sel.min(explorer_items.len().saturating_sub(1))));

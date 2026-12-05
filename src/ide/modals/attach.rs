@@ -2637,7 +2637,10 @@ impl AttachModalState {
         } else {
             opt_str(&self.password)
         };
-        let resolved_cid = if provider == AttachProvider::Quack {
+        let is_quack_backed = provider == AttachProvider::Quack
+            || (provider == AttachProvider::DuckLake
+                && self.ducklake_backend == DuckLakeBackend::Quack);
+        let resolved_cid = if is_quack_backed {
             resolved_token.as_ref().map(|tok| {
                 if has_explicit_password {
                     tok.clone()
@@ -2662,8 +2665,8 @@ impl AttachModalState {
             database: opt_str(&self.database),
             username: opt_str(&self.username),
             password: opt_str(&self.password),
-            token: resolved_token,
-            client_id: resolved_cid,
+            token: resolved_token.clone(),
+            client_id: resolved_cid.clone(),
             dsn: None,
             read_only: self.read_only,
             disable_ssl: self.disable_ssl,
@@ -2677,6 +2680,25 @@ impl AttachModalState {
             .and_then(|plan| crate::connectors::execute_attach_plan(conn, &plan, None))
         {
             Ok(_) => {
+                if is_quack_backed {
+                    if let Some(ref tok) = resolved_token {
+                        let ep = if !self.host.trim().is_empty() {
+                            Some(crate::engine::format_quack_endpoint(
+                                self.host.trim(),
+                                self.port.trim(),
+                            ))
+                        } else {
+                            None
+                        };
+                        crate::workspace::register_session_quack_creds(
+                            ep.as_deref(),
+                            Some(&alias),
+                            tok,
+                            resolved_cid.as_deref(),
+                            self.disable_ssl || self.insecure,
+                        );
+                    }
+                }
                 self.is_open = false;
                 Some(alias)
             }

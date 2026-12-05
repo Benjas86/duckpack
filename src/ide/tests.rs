@@ -2434,3 +2434,53 @@ fn test_workspace_failed_nodes_ctrl_a_save_and_multi_target_ctrl_u() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_loading_spinner_formatting_layout_and_duckdb_interrupt() {
+    use std::time::Duration;
+
+    // 1. Spinner formatting cycles braille frames and switches to Cancelling
+    let f0 = format_loading_spinner_line(0, "Running query", Duration::from_millis(1250), false);
+    let f1 = format_loading_spinner_line(1, "Running query", Duration::from_millis(2500), false);
+    let fc = format_loading_spinner_line(2, "Running query", Duration::from_millis(3100), true);
+    assert!(
+        f0.starts_with('⠋')
+            && f0.contains("Running query...")
+            && (f0.contains("1.2s") || f0.contains("1.3s"))
+    );
+    assert!(f1.starts_with('⠙') && f1.contains("2.5s"));
+    assert!(fc.contains("Cancelling running query...") && fc.contains("3.1s"));
+
+    // 2. Centered floating card clamps safely on both large and tiny viewports
+    let large = centered_loading_rect(Rect::new(20, 10, 100, 20), 54, 4);
+    assert_eq!(large.width, 54);
+    assert_eq!(large.height, 4);
+    assert_eq!(large.x, 43);
+    assert_eq!(large.y, 18);
+
+    let tiny = centered_loading_rect(Rect::new(0, 0, 12, 3), 54, 4);
+    assert!(tiny.width <= 12 && tiny.height <= 3);
+
+    // 3. Verify DuckDB InterruptHandle genuinely interrupts a heavy running query
+    let conn = Connection::open_in_memory().unwrap();
+    let handle = conn.interrupt_handle();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        handle.interrupt();
+    });
+    let res = conn.query_row(
+        "SELECT count(*) FROM range(50000000) a, range(100) b;",
+        [],
+        |r| r.get::<_, i64>(0),
+    );
+    let _ = stopper.join();
+    assert!(
+        res.is_err(),
+        "Expected heavy query to be interrupted via InterruptHandle"
+    );
+    let err_msg = res.unwrap_err().to_string();
+    assert!(
+        err_msg.contains("INTERRUPT Error") || err_msg.contains("Interrupted"),
+        "Unexpected interrupt error message: {err_msg}"
+    );
+}
