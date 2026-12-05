@@ -1,5 +1,6 @@
 pub(crate) mod attach;
 pub(crate) mod dialogs;
+pub(crate) mod export;
 pub(crate) mod input;
 pub(crate) mod project_modals;
 pub(crate) mod quack_auth;
@@ -11,6 +12,11 @@ pub(crate) use attach::{AttachModalState, AttachProvider, DuckLakeBackend};
 pub(crate) use dialogs::{
     DatabasePickerModalState, ExitConfirmationModalState, render_help_modal,
     render_schema_visualizer_modal,
+};
+#[allow(unused_imports)]
+pub(crate) use export::{
+    ExportFormat, ExportModalState, ExportRequest, ExportScope, build_copy_export_sql,
+    format_results_as_tsv, format_row_as_tsv, write_current_page_export,
 };
 #[allow(unused_imports)]
 pub(crate) use input::{

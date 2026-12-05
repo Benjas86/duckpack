@@ -50,6 +50,11 @@ duckpack apply --project-dir ./warehouse --env lakehouse --auto-approve --force-
 duckpack apply --project-dir ./warehouse --env prod --rbac-only --auto-approve
 ```
 
+### Target Safety Guards & Redacted CI Logging
+- **Always prints resolved target URI:** `diff` and `apply` print `Target: <redacted_uri>` upfront so CI/CD logs make the target unmistakable.
+- **No silent fallback to `local.duckdb` on `--env <profile>`:** Explicitly passing `--env prod` fails loudly if `duckpack.toml`, `[env.prod]`, or its `db` target is missing.
+- **Catches bare `host:port` & `quack.` typos:** Targets like `127.0.0.1:9494` or `quack.host:9494` fail immediately with a `Did you mean: db = "quack:..."` hint instead of silently creating a local DuckDB file with that name.
+
 ---
 
 ## 3. Immutable `.duckpack` Snapshot Artifacts (`compile`)

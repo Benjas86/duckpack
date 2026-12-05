@@ -25,9 +25,10 @@ pub(crate) use explorer::{
 };
 pub(crate) use modals::{
     AddBucketModalState, AttachModalState, DatabasePickerModalState, ExitConfirmationModalState,
-    InIdeDiffModalState, NewAssetModalState, QuackAuthModalState, SecretModalState,
-    TimeTravelModalState, populate_secret_modal_for_edit, render_help_modal,
-    render_schema_visualizer_modal,
+    ExportFormat, ExportModalState, ExportScope, InIdeDiffModalState, NewAssetModalState,
+    QuackAuthModalState, SecretModalState, TimeTravelModalState, build_copy_export_sql,
+    format_results_as_tsv, format_row_as_tsv, populate_secret_modal_for_edit, render_help_modal,
+    render_schema_visualizer_modal, write_current_page_export,
 };
 #[cfg(test)]
 pub(crate) use modals::{
@@ -74,6 +75,7 @@ pub(crate) fn format_loading_spinner_line(
 }
 
 /// Computes a centered floating modal rect clamped safely within `bounds`.
+#[cfg(test)]
 pub(crate) fn centered_loading_rect(bounds: Rect, max_width: u16, height: u16) -> Rect {
     let w = max_width.min(bounds.width.saturating_sub(2)).max(1);
     let h = height.min(bounds.height).max(1);
@@ -82,13 +84,172 @@ pub(crate) fn centered_loading_rect(bounds: Rect, max_width: u16, height: u16) -
     Rect::new(x, y, w, h)
 }
 
-/// Runs a potentially slow synchronous operation on the caller thread (preserving `&Connection`,
-/// temp tables, and active session state) while a scoped background UI thread animates a
-/// non-flickering braille spinner + live elapsed timer over the frozen Ratatui frame after a
-/// 120ms grace delay. When `interrupt_handle` is provided, pressing `Esc` or `Ctrl+C` interrupts
-/// the running DuckDB query immediately.
+/// Outcome of pressing a key while the "Cancel running query? [y/N]" confirmation is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancelConfirmAction {
+    ConfirmCancel,
+    KeepRunning,
+    Ignore,
+}
+
+/// Pure key handler for the `[y/N]` query-cancellation confirmation prompt.
+pub(crate) fn handle_cancel_confirm_key(code: KeyCode) -> CancelConfirmAction {
+    match code {
+        KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+            CancelConfirmAction::ConfirmCancel
+        }
+        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+            CancelConfirmAction::KeepRunning
+        }
+        _ => CancelConfirmAction::Ignore,
+    }
+}
+
+/// Tracks an active background SQL query executing on a cloned DuckDB connection so the rest
+/// of the IDE (Editor, Tabs, Project Explorer, Help) stays responsive while only the Results
+/// pane displays the animated loading state.
+struct ActiveBackgroundQuery {
+    tab_index: usize,
+    label: String,
+    started: Instant,
+    confirming_cancel: bool,
+    cancelling: bool,
+    interrupt_handle: Arc<duckdb::InterruptHandle>,
+    rx: std::sync::mpsc::Receiver<execution::BackgroundQueryOutcome>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ActiveBackgroundQuery {
+    fn cancel_and_join(mut self) {
+        self.interrupt_handle.interrupt();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Renders ONLY the Results pane as an animated loading / `[y/N]` cancel-confirmation pane
+/// without touching Explorer, Tabs, or Editor.
+#[allow(clippy::too_many_arguments)]
+fn render_results_loading_pane(
+    f: &mut ratatui::Frame<'_>,
+    area: Rect,
+    label: &str,
+    elapsed: Duration,
+    frame_idx: usize,
+    can_cancel: bool,
+    confirming_cancel: bool,
+    cancelling: bool,
+    tab_badge: Option<&str>,
+) {
+    if area.width < 6 || area.height < 3 {
+        return;
+    }
+    f.render_widget(Clear, area);
+
+    let accent = if confirming_cancel || cancelling {
+        Color::Yellow
+    } else {
+        Color::Cyan
+    };
+
+    let tab_suffix = tab_badge
+        .map(|b| format!(" ({})", b))
+        .unwrap_or_default();
+    let title = if cancelling {
+        format!(" Results{} [Cancelling... {:.1}s] ", tab_suffix, elapsed.as_secs_f64())
+    } else if confirming_cancel {
+        format!(" Results{} [Cancel Query? y/N] ", tab_suffix)
+    } else {
+        format!(" Results{} [Running... {:.1}s] ", tab_suffix, elapsed.as_secs_f64())
+    };
+
+    let bottom_hint = if cancelling {
+        " Interrupt sent — waiting for DuckDB to unwind... "
+    } else if confirming_cancel {
+        " [y / Enter] Yes, cancel  |  [n / Esc] Keep running "
+    } else if can_cancel {
+        " Esc: Cancel Query  |  [?] Help "
+    } else {
+        " Please wait... "
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Line::from(title).style(Style::default().fg(accent).add_modifier(Modifier::BOLD)))
+        .title_bottom(Line::from(bottom_hint).alignment(Alignment::Right))
+        .border_style(Style::default().fg(accent).add_modifier(Modifier::BOLD));
+
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let headline = format_loading_spinner_line(frame_idx, label, elapsed, cancelling);
+    let mut lines: Vec<Line> = Vec::new();
+    let content_height: u16 = if confirming_cancel { 3 } else { 3 };
+    let top_pad = inner.height.saturating_sub(content_height) / 2;
+    for _ in 0..top_pad {
+        lines.push(Line::from(""));
+    }
+
+    if cancelling {
+        lines.push(Line::from(Span::styled(
+            headline,
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Interrupt sent — waiting for DuckDB to unwind...",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else if confirming_cancel {
+        lines.push(Line::from(Span::styled(
+            format!("⚠ Cancel running query? ({:.1}s elapsed)", elapsed.as_secs_f64()),
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled(
+                "[y / Enter]",
+                Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" Yes, cancel query     "),
+            Span::styled(
+                "[n / Esc]",
+                Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" Keep running"),
+        ]));
+    } else {
+        lines.push(Line::from(Span::styled(
+            headline,
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+        if can_cancel {
+            lines.push(Line::from(Span::styled(
+                "You can keep editing SQL, switching tabs, or browsing Project files. Press Esc to cancel.",
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "Please wait...",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+
+    let para = Paragraph::new(lines)
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: false });
+    f.render_widget(para, inner);
+}
+
+/// Runs a synchronous operation on the caller thread (used only for session-scoped TEMP/USE/SET
+/// queries and catalog refreshes that cannot run on a cloned connection) while animating ONLY
+/// the Results pane and Status bar over the captured Ratatui frame snapshot (zero screen blanking!).
 fn run_with_loading_overlay<T, F>(
     terminal: &mut Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    base_buf: Option<ratatui::buffer::Buffer>,
     results_rect: Rect,
     status_rect: Rect,
     label: &str,
@@ -98,7 +259,6 @@ fn run_with_loading_overlay<T, F>(
 where
     F: FnOnce() -> T,
 {
-    let base_buf = terminal.current_buffer_mut().clone();
     let done = Arc::new(AtomicBool::new(false));
     let done_ui = Arc::clone(&done);
     let label_owned = label.to_string();
@@ -110,19 +270,30 @@ where
             let grace = Duration::from_millis(120);
             let tick = Duration::from_millis(80);
             let mut frame_idx: usize = 0;
+            let mut confirming_cancel = false;
             let mut cancelling = false;
 
             while !done_ui.load(Ordering::Acquire) {
                 if event::poll(tick).unwrap_or(false) {
                     if let Ok(ev) = event::read() {
                         if let Event::Key(key) = ev {
-                            let is_cancel = key.code == KeyCode::Esc
-                                || (key.code == KeyCode::Char('c')
-                                    && key.modifiers.contains(KeyModifiers::CONTROL));
-                            if is_cancel && !cancelling {
-                                if let Some(ref handle) = interrupt_handle {
-                                    handle.interrupt();
-                                    cancelling = true;
+                            if can_cancel && !cancelling {
+                                if confirming_cancel {
+                                    match handle_cancel_confirm_key(key.code) {
+                                        CancelConfirmAction::ConfirmCancel => {
+                                            if let Some(ref handle) = interrupt_handle {
+                                                handle.interrupt();
+                                                cancelling = true;
+                                                confirming_cancel = false;
+                                            }
+                                        }
+                                        CancelConfirmAction::KeepRunning => {
+                                            confirming_cancel = false;
+                                        }
+                                        CancelConfirmAction::Ignore => {}
+                                    }
+                                } else if key.code == KeyCode::Esc {
+                                    confirming_cancel = true;
                                 }
                             }
                         }
@@ -134,59 +305,42 @@ where
                 }
 
                 let elapsed = started.elapsed();
-                if elapsed < grace {
+                if elapsed < grace && !confirming_cancel && !cancelling {
                     continue;
                 }
 
                 let headline =
                     format_loading_spinner_line(frame_idx, &label_owned, elapsed, cancelling);
-                let hint = if cancelling {
-                    "Interrupt sent — waiting for engine to unwind..."
-                } else if can_cancel {
-                    "Press Esc or Ctrl+C to cancel"
-                } else {
-                    "Please wait..."
-                };
-                let accent = if cancelling {
+                let accent = if confirming_cancel || cancelling {
                     Color::Yellow
                 } else {
                     Color::Cyan
                 };
 
                 let _ = terminal.draw(|f| {
-                    let dst = f.buffer_mut();
-                    if dst.area == base_buf.area {
-                        *dst = base_buf.clone();
+                    if let Some(ref snap) = base_buf {
+                        let dst = f.buffer_mut();
+                        if dst.area == snap.area {
+                            *dst = snap.clone();
+                        }
                     }
 
-                    // 1. Floating loading badge centered in Results pane (or viewport if collapsed)
-                    let overlay_bounds = if results_rect.width >= 30 && results_rect.height >= 5 {
-                        results_rect
-                    } else {
-                        f.area()
-                    };
-                    if overlay_bounds.width >= 26 && overlay_bounds.height >= 4 {
-                        let card = centered_loading_rect(overlay_bounds, 54, 4);
-                        f.render_widget(Clear, card);
-                        let card_block = Block::default()
-                            .borders(Borders::ALL)
-                            .border_type(BorderType::Rounded)
-                            .border_style(Style::default().fg(accent).add_modifier(Modifier::BOLD))
-                            .style(Style::default().bg(Color::Rgb(20, 24, 34)));
-                        let card_text = vec![
-                            Line::from(Span::styled(
-                                headline.as_str(),
-                                Style::default().fg(accent).add_modifier(Modifier::BOLD),
-                            )),
-                            Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray))),
-                        ];
-                        let card_para = Paragraph::new(card_text)
-                            .block(card_block)
-                            .alignment(Alignment::Center);
-                        f.render_widget(card_para, card);
+                    // Update ONLY the Results pane (leaving Explorer, Tabs, and Editor intact!)
+                    if results_rect.width >= 10 && results_rect.height >= 4 {
+                        render_results_loading_pane(
+                            f,
+                            results_rect,
+                            &label_owned,
+                            elapsed,
+                            frame_idx,
+                            can_cancel,
+                            confirming_cancel,
+                            cancelling,
+                            None,
+                        );
                     }
 
-                    // 2. Live animated Status bar so progress is always visible
+                    // Animate the bottom Status bar as well
                     if status_rect.width >= 10 && status_rect.height >= 3 {
                         f.render_widget(Clear, status_rect);
                         let status_block = Block::default()
@@ -197,13 +351,17 @@ where
                             .title(
                                 Line::from(if cancelling {
                                     " Status [Cancelling...] "
+                                } else if confirming_cancel {
+                                    " Status [Cancel Query? y/N] "
                                 } else {
                                     " Status [Busy] "
                                 })
                                 .style(Style::default().fg(accent).add_modifier(Modifier::BOLD)),
                             );
-                        let status_line = if can_cancel && !cancelling {
-                            format!("{}  •  Esc / Ctrl+C to cancel", headline)
+                        let status_line = if confirming_cancel {
+                            "Cancel running query? Press [y/Enter] to cancel or [n/Esc] to keep running.".to_string()
+                        } else if can_cancel && !cancelling {
+                            format!("{}  •  Esc to cancel", headline)
                         } else {
                             headline.clone()
                         };
@@ -438,6 +596,7 @@ pub fn run_ide_loop_with_workspace(
     let mut in_ide_diff_modal = InIdeDiffModalState::new();
     let mut time_travel_modal = TimeTravelModalState::new();
     let mut quack_auth_modal = QuackAuthModalState::new();
+    let mut export_modal = ExportModalState::new();
 
     let mut explorer_state = ListState::default();
     let mut explorer_horizontal_scroll: usize = 0;
@@ -468,17 +627,97 @@ pub fn run_ide_loop_with_workspace(
     let mut max_schema_scroll = 0;
     // Lazy-initialized on first copy/paste to avoid Wayland/X11 IPC handshake at startup
     let mut os_clipboard: Option<arboard::Clipboard> = None;
+    let mut active_bg_query: Option<ActiveBackgroundQuery> = None;
+    let mut last_rendered_buf: Option<ratatui::buffer::Buffer> = None;
+    let mut deferred_explorer_refresh = false;
 
     loop {
-        let current_target = &tabs[active_tab_index].target_database;
-        if !current_target.is_empty() && meta.active_database != *current_target {
-            let _ = conn.execute(
-                &format!("USE \"{}\";", current_target.replace('"', "\"\"")),
-                [],
-            );
-            meta.active_database = current_target.clone();
-            for db in &mut meta.databases {
-                db.is_active = db.name == *current_target;
+        // 1. Poll active background query completion (non-blocking)
+        if let Some(bg) = active_bg_query.as_mut() {
+            match bg.rx.try_recv() {
+                Ok(outcome) => {
+                    if let Some(h) = bg.handle.take() {
+                        let _ = h.join();
+                    }
+                    active_bg_query = None;
+                    let tab_idx = outcome.tab_index.min(tabs.len().saturating_sub(1));
+                    let target_tab = &mut tabs[tab_idx];
+                    if !outcome.preserve_results {
+                        target_tab.column_names = outcome.column_names;
+                        target_tab.query_results = outcome.query_results;
+                        target_tab.is_paginated = outcome.is_paginated;
+                        target_tab.horizontal_scroll = 0;
+                        if !target_tab.query_results.is_empty() {
+                            target_tab.results_state.select(Some(0));
+                        } else {
+                            target_tab.results_state.select(None);
+                        }
+                    }
+                    if let Some(ref err_str) = outcome.error_for_highlight {
+                        handle_sql_error_position(&mut target_tab.textarea, err_str);
+                    }
+                    status_msg = if tab_idx != active_tab_index {
+                        format!("[Tab {}] {}", tab_idx + 1, outcome.status_msg)
+                    } else {
+                        outcome.status_msg
+                    };
+                    if outcome.trigger_explorer_refresh {
+                        deferred_explorer_refresh = true;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if let Some(h) = bg.handle.take() {
+                        let _ = h.join();
+                    }
+                    active_bg_query = None;
+                    status_msg = "Execution Error: Background query worker terminated unexpectedly.".to_string();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Apply any deferred catalog refresh once the background worker has finished
+        if deferred_explorer_refresh && active_bg_query.is_none() {
+            deferred_explorer_refresh = false;
+            let prev_selected = explorer_state.selected();
+            if explorer_mode == ExplorerMode::Project {
+                let (b, st) = get_git_branch_and_status(project_dir);
+                git_branch = b;
+                git_status = st;
+                explorer_items =
+                    rebuild_project_nodes(project_dir, &expanded_project_groups, &git_status);
+            } else {
+                meta = load_explorer_metadata(conn, project_dir, is_quack);
+                dictionary = meta.dictionary.clone();
+                autocomplete_matches.clear();
+                explorer_items = build_db_explorer_items(
+                    &meta,
+                    &expanded_groups,
+                    &expanded_tables,
+                    conn,
+                    is_quack,
+                    &failed_attachments,
+                );
+            }
+            if let Some(sel) = prev_selected {
+                explorer_state.select(Some(sel.min(explorer_items.len().saturating_sub(1))));
+            } else if !explorer_items.is_empty() {
+                explorer_state.select(Some(0));
+            }
+        }
+
+        // Only sync session USE on the primary connection when no background query is running
+        if active_bg_query.is_none() {
+            let current_target = &tabs[active_tab_index].target_database;
+            if !current_target.is_empty() && meta.active_database != *current_target {
+                let _ = conn.execute(
+                    &format!("USE \"{}\";", current_target.replace('"', "\"\"")),
+                    [],
+                );
+                meta.active_database = current_target.clone();
+                for db in &mut meta.databases {
+                    db.is_active = db.name == *current_target;
+                }
             }
         }
 
@@ -638,6 +877,15 @@ pub fn run_ide_loop_with_workspace(
                         format!("New Query {}", i + 1)
                     };
                     let dirty = if tab.is_dirty { " *" } else { "" };
+                    let busy_icon = if active_bg_query
+                        .as_ref()
+                        .map(|bg| bg.tab_index == i)
+                        .unwrap_or(false)
+                    {
+                        " ⏳"
+                    } else {
+                        ""
+                    };
                     let db_badge = if !tab.target_database.is_empty() {
                         format!(" ({})", tab.target_database)
                     } else {
@@ -651,7 +899,7 @@ pub fn run_ide_loop_with_workspace(
                         Style::default().fg(Color::DarkGray)
                     };
                     Line::from(vec![Span::styled(
-                        format!(" {}{}{} ", name, db_badge, dirty),
+                        format!(" {}{}{}{} ", name, db_badge, dirty, busy_icon),
                         style,
                     )])
                 })
@@ -738,7 +986,26 @@ pub fn run_ide_loop_with_workspace(
 
             let active_tab = &mut tabs[active_tab_index];
 
-            if active_tab.query_results.is_empty() && active_tab.column_names.is_empty() {
+            if let Some(ref bg) = active_bg_query {
+                let elapsed = bg.started.elapsed();
+                let frame_idx = (elapsed.as_millis() / 80) as usize;
+                let other_tab_badge = if bg.tab_index != active_tab_index {
+                    Some(format!("Tab {}", bg.tab_index + 1))
+                } else {
+                    None
+                };
+                render_results_loading_pane(
+                    f,
+                    right_chunks[2],
+                    &bg.label,
+                    elapsed,
+                    frame_idx,
+                    true,
+                    bg.confirming_cancel,
+                    bg.cancelling,
+                    other_tab_badge.as_deref(),
+                );
+            } else if active_tab.query_results.is_empty() && active_tab.column_names.is_empty() {
                 let results_block = Block::default()
                     .borders(Borders::ALL)
                     .title(" Results ")
@@ -816,12 +1083,12 @@ pub fn run_ide_loop_with_workspace(
 
                 let nav_hint = if total_cols > visible_indices.len() {
                     format!(
-                        " ◄/► Scroll Cols | [n/p] Page | [l] Limit ({}) | [?] Help ",
+                        " ◄/► Cols | [n/p] Page | [l] Limit ({}) | [y] Copy Row | [Ctrl+O] Export | [?] Help ",
                         active_tab.pagination_limit_label()
                     )
                 } else {
                     format!(
-                        " [n/p] Page | [l] Limit ({}) | [?] Help ",
+                        " [n/p] Page | [l] Limit ({}) | [y] Copy Row | [Ctrl+O] Export | [?] Help ",
                         active_tab.pagination_limit_label()
                     )
                 };
@@ -892,6 +1159,8 @@ pub fn run_ide_loop_with_workspace(
                 time_travel_modal.render(f);
             } else if quack_auth_modal.is_open {
                 quack_auth_modal.render(f);
+            } else if export_modal.is_open {
+                export_modal.render(f);
             }
 
             // Status Bar
@@ -903,28 +1172,78 @@ pub fn run_ide_loop_with_workspace(
                 " Status [Click box to copy 📋] "
             };
 
+            let bg_status_override: Option<(String, Color, String)> =
+                active_bg_query.as_ref().map(|bg| {
+                    let elapsed = bg.started.elapsed();
+                    let frame_idx = (elapsed.as_millis() / 80) as usize;
+                    let headline =
+                        format_loading_spinner_line(frame_idx, &bg.label, elapsed, bg.cancelling);
+                    if bg.cancelling {
+                        (
+                            " Status [Cancelling...] ".to_string(),
+                            Color::Yellow,
+                            headline,
+                        )
+                    } else if bg.confirming_cancel {
+                        (
+                            " Status [Cancel Query? y/N] ".to_string(),
+                            Color::Yellow,
+                            "Cancel running query? Press [y/Enter] to cancel or [n/Esc] to keep running.".to_string(),
+                        )
+                    } else {
+                        (
+                            " Status [Busy — Esc to cancel] ".to_string(),
+                            Color::Cyan,
+                            if status_msg.starts_with("Query ") || status_msg.starts_with("Cannot ") {
+                                format!("{}  •  {}", headline, status_msg)
+                            } else {
+                                format!("{}  •  Esc to cancel", headline)
+                            },
+                        )
+                    }
+                });
+
+            let (status_title_owned, status_border_color, status_text_owned) =
+                if let Some((t, c, txt)) = bg_status_override {
+                    (t, c, txt)
+                } else {
+                    (
+                        status_title.to_string(),
+                        if is_error_status {
+                            Color::LightRed
+                        } else {
+                            Color::DarkGray
+                        },
+                        status_msg.clone(),
+                    )
+                };
+
             let status_block = Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .padding(Padding::horizontal(1))
-                .border_style(if is_error_status {
+                .border_style(if is_error_status || active_bg_query.is_some() {
                     Style::default()
-                        .fg(Color::LightRed)
+                        .fg(status_border_color)
                         .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(Color::DarkGray)
                 })
-                .title(Line::from(status_title).style(if is_error_status {
+                .title(Line::from(status_title_owned).style(if is_error_status {
                     Style::default()
                         .fg(Color::LightRed)
+                        .add_modifier(Modifier::BOLD)
+                } else if active_bg_query.is_some() {
+                    Style::default()
+                        .fg(status_border_color)
                         .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(Color::Cyan)
                 }));
 
-            let status = Paragraph::new(status_msg.as_str())
+            let status = Paragraph::new(status_text_owned)
                 .block(status_block)
-                .style(if is_error_status {
+                .style(if is_error_status && active_bg_query.is_none() {
                     Style::default().fg(Color::LightRed)
                 } else {
                     Style::default().fg(Color::White)
@@ -932,6 +1251,8 @@ pub fn run_ide_loop_with_workspace(
                 .wrap(Wrap { trim: false });
             f.render_widget(status, right_chunks[3]);
             current_status_rect = right_chunks[3];
+            // Capture the freshly rendered frame BEFORE swap_buffers() resets current_buffer_mut()
+            last_rendered_buf = Some(f.buffer_mut().clone());
         })?;
 
         let mut execute_query = false;
@@ -943,7 +1264,16 @@ pub fn run_ide_loop_with_workspace(
         let mut trigger_explorer_action = false;
         let mut trigger_explorer_refresh = false;
         let mut trigger_pagination: Option<i32> = None;
-        let ev = event::read()?;
+
+        let ev = if active_bg_query.is_some() {
+            if event::poll(Duration::from_millis(80))? {
+                event::read()?
+            } else {
+                continue;
+            }
+        } else {
+            event::read()?
+        };
 
         match ev {
             Event::Mouse(mouse) => {
@@ -955,6 +1285,9 @@ pub fn run_ide_loop_with_workspace(
                             if mouse.column >= current_exit_dialog_rect.left()
                                 && mouse.column < center_x
                             {
+                                if let Some(bg) = active_bg_query.take() {
+                                    bg.cancel_and_join();
+                                }
                                 break;
                             } else if mouse.column >= center_x
                                 && mouse.column <= current_exit_dialog_rect.right()
@@ -1307,14 +1640,39 @@ pub fn run_ide_loop_with_workspace(
                     secret_modal.paste_text(&pasted_text);
                 } else if quack_auth_modal.is_open {
                     quack_auth_modal.paste_text(&pasted_text);
+                } else if export_modal.is_open {
+                    export_modal.paste_text(&pasted_text);
                 } else if focus == FocusPane::Editor {
                     tabs[active_tab_index].textarea.insert_str(&pasted_text);
                 }
             }
             Event::Key(key) => {
+                if let Some(ref mut bg) = active_bg_query {
+                    if bg.confirming_cancel {
+                        match handle_cancel_confirm_key(key.code) {
+                            CancelConfirmAction::ConfirmCancel => {
+                                bg.interrupt_handle.interrupt();
+                                bg.cancelling = true;
+                                bg.confirming_cancel = false;
+                                status_msg = "Cancelling running query...".to_string();
+                            }
+                            CancelConfirmAction::KeepRunning => {
+                                bg.confirming_cancel = false;
+                                status_msg = "Cancel aborted — query still running.".to_string();
+                            }
+                            CancelConfirmAction::Ignore => {}
+                        }
+                        continue;
+                    }
+                }
                 if exit_confirm_modal.is_open {
                     match exit_confirm_modal.handle_key(key) {
-                        Some(true) => break,
+                        Some(true) => {
+                            if let Some(bg) = active_bg_query.take() {
+                                bg.cancel_and_join();
+                            }
+                            break;
+                        }
                         Some(false) => status_msg = "Exit cancelled".to_string(),
                         None => {}
                     }
@@ -1419,22 +1777,202 @@ pub fn run_ide_loop_with_workspace(
                         status_msg = msg;
                         trigger_explorer_refresh = true;
                     }
+                } else if export_modal.is_open {
+                    if key.code == KeyCode::Char('v')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        if let Some(text) = get_clipboard_text(&mut os_clipboard) {
+                            export_modal.paste_text(&text);
+                        }
+                    } else if let Some(req) = export_modal.handle_key(key) {
+                        let tab_idx = active_tab_index;
+                        let active_tab = &tabs[tab_idx];
+                        match req.format {
+                            ExportFormat::ClipboardTsv => {
+                                let tsv = format_results_as_tsv(
+                                    &active_tab.column_names,
+                                    &active_tab.query_results,
+                                );
+                                if set_clipboard_text(&tsv, &mut os_clipboard) {
+                                    status_msg = format!(
+                                        "Copied {} row(s) as TSV to clipboard.",
+                                        active_tab.query_results.len()
+                                    );
+                                } else {
+                                    status_msg =
+                                        "Export Error: Could not access system clipboard."
+                                            .to_string();
+                                }
+                            }
+                            fmt => {
+                                if let Some(out_path) = req.output_path {
+                                    let in_queries = out_path.starts_with(&queries_dir);
+                                    match req.scope {
+                                        ExportScope::CurrentPage => {
+                                            match write_current_page_export(
+                                                &active_tab.column_names,
+                                                &active_tab.query_results,
+                                                &out_path,
+                                                fmt,
+                                            ) {
+                                                Ok(n) => {
+                                                    status_msg = format!(
+                                                        "Exported {} loaded row(s) ({}) to {}",
+                                                        n,
+                                                        fmt.label(),
+                                                        out_path.display()
+                                                    );
+                                                    if in_queries {
+                                                        trigger_explorer_refresh = true;
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    status_msg = format!("Export Error: {}", e);
+                                                }
+                                            }
+                                        }
+                                        ExportScope::FullQuery => {
+                                            let base_q = active_tab
+                                                .base_query
+                                                .clone()
+                                                .unwrap_or_else(|| {
+                                                    active_tab.textarea.lines().join("\n")
+                                                });
+                                            let dir_res = out_path
+                                                .parent()
+                                                .filter(|p| !p.as_os_str().is_empty())
+                                                .map(std::fs::create_dir_all)
+                                                .transpose();
+                                            if let Err(e) = dir_res {
+                                                status_msg = format!(
+                                                    "Export Error: failed to create directory: {}",
+                                                    e
+                                                );
+                                            } else {
+                                                match build_copy_export_sql(&base_q, &out_path, fmt)
+                                                {
+                                                    Ok(copy_sql) => {
+                                                        let label =
+                                                            format!("Exporting {}", fmt.label());
+                                                        let bg_conn_opt =
+                                                            if execution::can_run_query_in_background(
+                                                                conn, &base_q,
+                                                            ) {
+                                                                conn.try_clone().ok()
+                                                            } else {
+                                                                None
+                                                            };
+                                                        if let Some(bg_conn) = bg_conn_opt {
+                                                            let interrupt_handle =
+                                                                bg_conn.interrupt_handle();
+                                                            let (tx, rx) =
+                                                                std::sync::mpsc::channel();
+                                                            let target_db =
+                                                                active_tab.target_database.clone();
+                                                            let fmt_lbl = fmt.label();
+                                                            let handle = std::thread::spawn(
+                                                                move || {
+                                                                    let outcome = execution::execute_background_copy_export(
+                                                                        bg_conn,
+                                                                        tab_idx,
+                                                                        target_db,
+                                                                        is_quack,
+                                                                        copy_sql,
+                                                                        out_path,
+                                                                        fmt_lbl,
+                                                                        in_queries,
+                                                                    );
+                                                                    let _ = tx.send(outcome);
+                                                                },
+                                                            );
+                                                            active_bg_query =
+                                                                Some(ActiveBackgroundQuery {
+                                                                    tab_index: tab_idx,
+                                                                    label,
+                                                                    started: Instant::now(),
+                                                                    confirming_cancel: false,
+                                                                    cancelling: false,
+                                                                    interrupt_handle,
+                                                                    rx,
+                                                                    handle: Some(handle),
+                                                                });
+                                                        } else {
+                                                            let interrupt_handle =
+                                                                conn.interrupt_handle();
+                                                            let res = run_with_loading_overlay(
+                                                                terminal,
+                                                                last_rendered_buf.clone(),
+                                                                current_results_rect,
+                                                                current_status_rect,
+                                                                &label,
+                                                                Some(interrupt_handle),
+                                                                || conn.execute_batch(&copy_sql),
+                                                            );
+                                                            match res {
+                                                                Ok(()) => {
+                                                                    status_msg = format!(
+                                                                        "Exported full query ({}) to {}",
+                                                                        fmt.label(),
+                                                                        out_path.display()
+                                                                    );
+                                                                    if in_queries {
+                                                                        trigger_explorer_refresh =
+                                                                            true;
+                                                                    }
+                                                                }
+                                                                Err(e) => {
+                                                                    let err_s = crate::sql_utils::redact_connection_credentials(&e.to_string());
+                                                                    if err_s.contains("INTERRUPT Error")
+                                                                        || err_s.contains("Interrupted!")
+                                                                    {
+                                                                        let _ = std::fs::remove_file(&out_path);
+                                                                        status_msg = "Export cancelled by user.".to_string();
+                                                                    } else {
+                                                                        status_msg = format!("Export Error: {}", err_s);
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        status_msg = format!("Export Error: {}", e);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } else if key.code == KeyCode::Char('a')
                     && key.modifiers.contains(KeyModifiers::CONTROL)
                 {
-                    attach_modal.reset();
+                    if active_bg_query.is_some() {
+                        status_msg = "Query running — press Esc to cancel before attaching a database.".to_string();
+                    } else {
+                        attach_modal.reset();
+                    }
                 } else if key.code == KeyCode::Char('k')
                     && key.modifiers.contains(KeyModifiers::CONTROL)
                 {
-                    secret_modal.reset();
+                    if active_bg_query.is_some() {
+                        status_msg = "Query running — press Esc to cancel before managing secrets.".to_string();
+                    } else {
+                        secret_modal.reset();
+                    }
                 } else if key.code == KeyCode::Char('u')
                     && key.modifiers.contains(KeyModifiers::CONTROL)
                 {
-                    let tab_cat = tabs
-                        .get(active_tab_index)
-                        .map(|t| t.target_database.as_str())
-                        .filter(|c| !c.is_empty() && *c != "memory");
-                    quack_auth_modal.open_with_env(conn, project_dir, tab_cat, env_profile);
+                    if active_bg_query.is_some() {
+                        status_msg = "Query running — press Esc to cancel before opening Quack RBAC.".to_string();
+                    } else {
+                        let tab_cat = tabs
+                            .get(active_tab_index)
+                            .map(|t| t.target_database.as_str())
+                            .filter(|c| !c.is_empty() && *c != "memory");
+                        quack_auth_modal.open_with_env(conn, project_dir, tab_cat, env_profile);
+                    }
                 } else if show_help || show_schema_visualizer {
                     if key.code == KeyCode::Esc
                         || key.code == KeyCode::Char('q')
@@ -1451,6 +1989,10 @@ pub fn run_ide_loop_with_workspace(
                     }
                 } else {
                     if key.code == KeyCode::F(2) {
+                        if active_bg_query.is_some() {
+                            status_msg = "Query running — press Esc to cancel before switching databases.".to_string();
+                            continue;
+                        }
                         db_picker_modal.open_for_current(
                             &tabs[active_tab_index].target_database,
                             &meta.databases,
@@ -1466,6 +2008,10 @@ pub fn run_ide_loop_with_workspace(
                     if key.code == KeyCode::Char('g')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
                     {
+                        if active_bg_query.is_some() {
+                            status_msg = "Query running — press Esc to cancel before generating schema diagram.".to_string();
+                            continue;
+                        }
                         show_schema_visualizer = true;
                         schema_scroll = 0;
                         schema_ascii_tree =
@@ -1477,6 +2023,10 @@ pub fn run_ide_loop_with_workspace(
                     }
 
                     if key.code == KeyCode::F(3) {
+                        if active_bg_query.is_some() {
+                            status_msg = "Query running — stay in Project view or press Esc to cancel first.".to_string();
+                            continue;
+                        }
                         explorer_mode = ExplorerMode::Database;
                         explorer_items = build_db_explorer_items(
                             &meta,
@@ -1510,6 +2060,10 @@ pub fn run_ide_loop_with_workspace(
                         || (key.code == KeyCode::Char('d')
                             && key.modifiers.contains(KeyModifiers::CONTROL))
                     {
+                        if active_bg_query.is_some() {
+                            status_msg = "Query running — press Esc to cancel before running schema diff.".to_string();
+                            continue;
+                        }
                         let tab_cat = tabs
                             .get(active_tab_index)
                             .map(|t| t.target_database.as_str())
@@ -1586,9 +2140,21 @@ pub fn run_ide_loop_with_workspace(
                         }
                     }
 
-                    // Global quit confirmation prompt
+                    // Global Esc: dismiss autocomplete first; if a query is running, prompt [y/N]
+                    // to cancel it instead of quitting immediately; otherwise open exit prompt.
                     if key.code == KeyCode::Esc {
-                        exit_confirm_modal.open();
+                        if !autocomplete_matches.is_empty() {
+                            autocomplete_matches.clear();
+                            autocomplete_index = 0;
+                        } else if let Some(ref mut bg) = active_bg_query {
+                            if !bg.cancelling {
+                                bg.confirming_cancel = true;
+                            } else {
+                                exit_confirm_modal.open();
+                            }
+                        } else {
+                            exit_confirm_modal.open();
+                        }
                         continue;
                     }
 
@@ -1635,7 +2201,18 @@ pub fn run_ide_loop_with_workspace(
                     if key.code == KeyCode::Char('w')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
                     {
+                        if let Some(ref bg) = active_bg_query {
+                            if bg.tab_index == active_tab_index {
+                                status_msg = "Cannot close tab while its query is running — press Esc to cancel first.".to_string();
+                                continue;
+                            }
+                        }
                         tabs.remove(active_tab_index);
+                        if let Some(ref mut bg) = active_bg_query {
+                            if active_tab_index < bg.tab_index {
+                                bg.tab_index = bg.tab_index.saturating_sub(1);
+                            }
+                        }
                         if tabs.is_empty() {
                             tabs.push(EditorTab::new(meta.active_database.clone()));
                         }
@@ -1754,6 +2331,10 @@ pub fn run_ide_loop_with_workspace(
                             } else if key.code == KeyCode::Enter || key.code == KeyCode::Char(' ') {
                                 trigger_explorer_action = true;
                             } else if key.code == KeyCode::Char('1') {
+                                if active_bg_query.is_some() {
+                                    status_msg = "Query running — stay in Project view or press Esc to cancel first.".to_string();
+                                    continue;
+                                }
                                 explorer_mode = ExplorerMode::Database;
                                 explorer_items = build_db_explorer_items(
                                     &meta,
@@ -1785,6 +2366,8 @@ pub fn run_ide_loop_with_workspace(
                                         .selected()
                                         .and_then(|idx| explorer_items.get(idx));
                                     new_asset_modal.open_for_node(selected_node);
+                                } else if active_bg_query.is_some() {
+                                    status_msg = "Query running — press Esc to cancel before modifying attachments or secrets.".to_string();
                                 } else if let Some(selected) = explorer_state.selected() {
                                     if selected < explorer_items.len() {
                                         match &explorer_items[selected].node_type {
@@ -1846,6 +2429,8 @@ pub fn run_ide_loop_with_workspace(
                                     );
                                     status_msg =
                                         "Project files and git status refreshed.".to_string();
+                                } else if active_bg_query.is_some() {
+                                    status_msg = "Query running — press Esc to cancel before refreshing database catalog.".to_string();
                                 } else {
                                     let selected_failed_alias = explorer_state
                                         .selected()
@@ -1878,7 +2463,9 @@ pub fn run_ide_loop_with_workspace(
                             } else if key.code == KeyCode::Char('q')
                                 || key.code == KeyCode::Char('s')
                             {
-                                if let Some(selected) = explorer_state.selected() {
+                                if active_bg_query.is_some() {
+                                    status_msg = "Query already running — press Esc to cancel first.".to_string();
+                                } else if let Some(selected) = explorer_state.selected() {
                                     if selected < explorer_items.len() {
                                         let item_type = &explorer_items[selected].node_type;
                                         let item_name = &explorer_items[selected].name;
@@ -2142,7 +2729,9 @@ pub fn run_ide_loop_with_workspace(
                                 }
                             } else if key.code == KeyCode::Char('d') || key.code == KeyCode::Delete
                             {
-                                if let Some(selected) = explorer_state.selected() {
+                                if active_bg_query.is_some() {
+                                    status_msg = "Query running — press Esc to cancel before detaching or deleting items.".to_string();
+                                } else if let Some(selected) = explorer_state.selected() {
                                     if selected < explorer_items.len() {
                                         match &explorer_items[selected].node_type {
                                             NodeType::Database { is_active, .. } => {
@@ -2413,6 +3002,22 @@ pub fn run_ide_loop_with_workspace(
                                         active_tab.results_state.select(Some(new_sel));
                                     }
                                 }
+                            } else if key.code == KeyCode::Char('y')
+                                || key.code == KeyCode::Char('Y')
+                                || (key.code == KeyCode::Char('c')
+                                    && key.modifiers.contains(KeyModifiers::CONTROL))
+                            {
+                                if let Some(sel) = active_tab.results_state.selected() {
+                                    if let Some(row) = active_tab.query_results.get(sel) {
+                                        let tsv = format_row_as_tsv(row);
+                                        if set_clipboard_text(&tsv, &mut os_clipboard) {
+                                            status_msg = format!(
+                                                "Copied row {} as TSV to clipboard.",
+                                                sel + 1
+                                            );
+                                        }
+                                    }
+                                }
                             } else if key.code == KeyCode::Char('n')
                                 || key.code == KeyCode::Char('N')
                             {
@@ -2543,133 +3148,205 @@ pub fn run_ide_loop_with_workspace(
         }
 
         if export_query {
-            let active_tab = &tabs[active_tab_index];
-            if active_tab.query_results.is_empty() {
-                status_msg = "No results to export!".to_string();
+            if active_bg_query.is_some() {
+                status_msg = "Query already running — press Esc to cancel before exporting.".to_string();
             } else {
-                let name = format!(
-                    "export_{}.csv",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs()
-                );
-                let path = queries_dir.join(&name);
-                let mut csv_content = String::new();
-                csv_content.push_str(&active_tab.column_names.join(","));
-                csv_content.push('\n');
-                for row in &active_tab.query_results {
-                    let escaped_row: Vec<String> = row
-                        .iter()
-                        .map(|c| {
-                            if c.contains(',') || c.contains('"') || c.contains('\n') {
-                                format!("\"{}\"", c.replace("\"", "\"\""))
-                            } else {
-                                c.clone()
-                            }
-                        })
-                        .collect();
-                    csv_content.push_str(&escaped_row.join(","));
-                    csv_content.push('\n');
-                }
-                if let Err(e) = std::fs::write(&path, csv_content) {
-                    status_msg = format!("Error exporting CSV: {}", e);
+                let active_tab = &tabs[active_tab_index];
+                let candidate_q = active_tab
+                    .base_query
+                    .as_deref()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| active_tab.textarea.lines().join("\n"));
+                let q_lower = candidate_q.trim().to_lowercase();
+                let can_full = q_lower.starts_with("select")
+                    || q_lower.starts_with("with")
+                    || q_lower.starts_with("from")
+                    || q_lower.starts_with("values")
+                    || q_lower.starts_with("--")
+                    || q_lower.starts_with("/*");
+                if active_tab.query_results.is_empty() && !can_full {
+                    status_msg = "No results or SELECT query to export!".to_string();
                 } else {
-                    status_msg = format!("Results exported to {}", name);
+                    export_modal.open(
+                        &queries_dir,
+                        project_dir,
+                        active_tab.query_results.len(),
+                        can_full,
+                    );
                 }
             }
         }
 
         if execute_query || trigger_pagination.is_some() {
-            let active_tab = &mut tabs[active_tab_index];
-            let busy_label = if trigger_pagination.is_some() {
-                "Fetching page"
+            if active_bg_query.is_some() {
+                status_msg = "Query already running — press Esc to cancel first.".to_string();
             } else {
-                "Running query"
-            };
-            let interrupt_handle = conn.interrupt_handle();
-            if let Some(outcome) = run_with_loading_overlay(
-                terminal,
-                current_results_rect,
-                current_status_rect,
-                busy_label,
-                Some(interrupt_handle),
-                || {
-                    execution::execute_ide_query(
-                        conn,
-                        active_tab,
-                        &mut meta,
-                        &queries_dir,
-                        db_path,
-                        is_quack,
-                        is_remote_db,
-                        quack_disable_ssl,
-                        trigger_pagination,
-                    )
-                },
-            ) {
-                status_msg = outcome.status_msg;
-                if outcome.trigger_explorer_refresh {
-                    trigger_explorer_refresh = true;
+                let busy_label = if trigger_pagination.is_some() {
+                    "Fetching page"
+                } else {
+                    "Running query"
+                };
+                let tab_idx = active_tab_index;
+                match execution::prepare_background_query_request(
+                    conn,
+                    tab_idx,
+                    &mut tabs[tab_idx],
+                    &meta,
+                    &queries_dir,
+                    db_path,
+                    is_quack,
+                    is_remote_db,
+                    quack_disable_ssl,
+                    trigger_pagination,
+                ) {
+                    Err(msg) => {
+                        status_msg = msg;
+                    }
+                    Ok(None) => {}
+                    Ok(Some(req)) => {
+                        let bg_conn_opt =
+                            if execution::can_run_query_in_background(conn, &req.query_to_execute) {
+                                conn.try_clone().ok()
+                            } else {
+                                None
+                            };
+
+                        if let Some(bg_conn) = bg_conn_opt {
+                            let active_tab = &mut tabs[tab_idx];
+                            active_tab.query_results.clear();
+                            active_tab.column_names.clear();
+                            active_tab.horizontal_scroll = 0;
+                            active_tab
+                                .textarea
+                                .set_search_pattern(SQL_KEYWORD_PATTERN)
+                                .unwrap_or(());
+                            active_tab.textarea.set_search_style(
+                                Style::default()
+                                    .fg(Color::Cyan)
+                                    .add_modifier(Modifier::BOLD),
+                            );
+
+                            let interrupt_handle = bg_conn.interrupt_handle();
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            let handle = std::thread::spawn(move || {
+                                let outcome = execution::execute_background_query(bg_conn, req);
+                                let _ = tx.send(outcome);
+                            });
+                            active_bg_query = Some(ActiveBackgroundQuery {
+                                tab_index: tab_idx,
+                                label: busy_label.to_string(),
+                                started: Instant::now(),
+                                confirming_cancel: false,
+                                cancelling: false,
+                                interrupt_handle,
+                                rx,
+                                handle: Some(handle),
+                            });
+                        } else {
+                            // Session-scoped query (TEMP table/view, USE, SET, ATTACH, etc.):
+                            // run on primary connection while keeping Explorer/Editor/Tabs intact.
+                            let active_tab = &mut tabs[tab_idx];
+                            let interrupt_handle = conn.interrupt_handle();
+                            if let Some(outcome) = run_with_loading_overlay(
+                                terminal,
+                                last_rendered_buf.clone(),
+                                current_results_rect,
+                                current_status_rect,
+                                busy_label,
+                                Some(interrupt_handle),
+                                || {
+                                    execution::execute_ide_query(
+                                        conn,
+                                        active_tab,
+                                        &mut meta,
+                                        &queries_dir,
+                                        db_path,
+                                        is_quack,
+                                        is_remote_db,
+                                        quack_disable_ssl,
+                                        trigger_pagination,
+                                    )
+                                },
+                            ) {
+                                status_msg = outcome.status_msg;
+                                if outcome.trigger_explorer_refresh {
+                                    trigger_explorer_refresh = true;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
 
         if trigger_explorer_refresh {
-            let prev_selected = explorer_state.selected();
-            if explorer_mode == ExplorerMode::Project {
-                let (b, st) = get_git_branch_and_status(project_dir);
-                git_branch = b;
-                git_status = st;
-                explorer_items =
-                    rebuild_project_nodes(project_dir, &expanded_project_groups, &git_status);
+            if active_bg_query.is_some() && explorer_mode == ExplorerMode::Database {
+                status_msg =
+                    "Query running — press Esc to cancel before refreshing database catalog."
+                        .to_string();
             } else {
-                let (loaded_meta, built_items) = run_with_loading_overlay(
-                    terminal,
-                    current_results_rect,
-                    current_status_rect,
-                    "Refreshing catalog",
-                    None,
-                    || {
-                        let m = load_explorer_metadata(conn, project_dir, is_quack);
-                        if !m.queries.is_empty() {
-                            expanded_groups.insert("Queries".to_string());
-                        }
-                        if m.databases.len() > 1 {
-                            for db in &m.databases {
-                                if db.is_active {
-                                    expanded_groups.insert(format!("db:{}", db.name));
-                                    expanded_groups.insert(format!("{}:Tables", db.name));
-                                }
+                let prev_selected = explorer_state.selected();
+                if explorer_mode == ExplorerMode::Project {
+                    let (b, st) = get_git_branch_and_status(project_dir);
+                    git_branch = b;
+                    git_status = st;
+                    explorer_items =
+                        rebuild_project_nodes(project_dir, &expanded_project_groups, &git_status);
+                } else {
+                    let (loaded_meta, built_items) = run_with_loading_overlay(
+                        terminal,
+                        last_rendered_buf.clone(),
+                        current_results_rect,
+                        current_status_rect,
+                        "Refreshing catalog",
+                        None,
+                        || {
+                            let m = load_explorer_metadata(conn, project_dir, is_quack);
+                            if !m.queries.is_empty() {
+                                expanded_groups.insert("Queries".to_string());
                             }
-                        } else {
-                            expanded_groups.insert("Tables".to_string());
-                        }
-                        let items = build_db_explorer_items(
-                            &m,
-                            &expanded_groups,
-                            &expanded_tables,
-                            conn,
-                            is_quack,
-                            &failed_attachments,
-                        );
-                        (m, items)
-                    },
-                );
-                meta = loaded_meta;
-                dictionary = meta.dictionary.clone();
-                autocomplete_matches.clear();
-                explorer_items = built_items;
-            }
-            if let Some(sel) = prev_selected {
-                explorer_state.select(Some(sel.min(explorer_items.len().saturating_sub(1))));
-            } else if !explorer_items.is_empty() {
-                explorer_state.select(Some(0));
+                            if m.databases.len() > 1 {
+                                for db in &m.databases {
+                                    if db.is_active {
+                                        expanded_groups.insert(format!("db:{}", db.name));
+                                        expanded_groups.insert(format!("{}:Tables", db.name));
+                                    }
+                                }
+                            } else {
+                                expanded_groups.insert("Tables".to_string());
+                            }
+                            let items = build_db_explorer_items(
+                                &m,
+                                &expanded_groups,
+                                &expanded_tables,
+                                conn,
+                                is_quack,
+                                &failed_attachments,
+                            );
+                            (m, items)
+                        },
+                    );
+                    meta = loaded_meta;
+                    dictionary = meta.dictionary.clone();
+                    autocomplete_matches.clear();
+                    explorer_items = built_items;
+                }
+                if let Some(sel) = prev_selected {
+                    explorer_state.select(Some(sel.min(explorer_items.len().saturating_sub(1))));
+                } else if !explorer_items.is_empty() {
+                    explorer_state.select(Some(0));
+                }
             }
         }
 
         if trigger_explorer_action {
-            if let Some(selected) = explorer_state.selected() {
+            if active_bg_query.is_some() && explorer_mode == ExplorerMode::Database {
+                status_msg =
+                    "Query running — press Esc to cancel before running catalog actions."
+                        .to_string();
+            } else if let Some(selected) = explorer_state.selected() {
                 if selected < explorer_items.len() {
                     let item_type = explorer_items[selected].node_type.clone();
                     let item_name = explorer_items[selected].name.clone();

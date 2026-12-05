@@ -54,8 +54,8 @@ duckpack explore --env staging
 | | `Ctrl+B` / `v` | **Validate Project** SQL syntax and dependencies against Shadow DB |
 | | `Alt+W` | Cycle Explorer width presets (`25%` → `35%` → `50%`) |
 | | `Alt+]` / `Alt+[` | Widen / narrow Explorer pane by 5% |
-| | `Ctrl+C` / `Esc` | Cancel modal / confirm quit IDE |
-| **Editor** | `Ctrl+E` / `F5` | **Execute query** in active tab (or execute highlighted selection only) |
+| | `Esc` | Dismiss autocomplete / prompt **`[y/N]` to cancel a running query** / close modal / confirm quit IDE |
+| **Editor** | `Ctrl+E` / `F5` | **Execute query** in background (or execute highlighted selection only) while Explorer/Editor/Tabs remain responsive |
 | | `Shift + Arrows` | Highlight a sub-statement to run only the selected SQL on `Ctrl+E` |
 | | `F2` | **Database Quick-Picker:** switch active tab's target catalog (`▲`/`▼` or `j`/`k`, `Enter`) |
 | | `Ctrl+Space` | **Intelligent Autocomplete** (prioritizes active tab's catalog objects & columns) |
@@ -93,8 +93,9 @@ duckpack explore --env staging
 | | `Shift + ◄ / ►` | Fast horizontal column scrolling across wide tables |
 | | `Home` / `End` | Jump to first / last column |
 | | `PgUp` / `PgDn` | Fast vertical page scroll |
-| | `n` / `p` | Next / Previous 500-row result page |
-| | `Ctrl+O` | Export active query results to CSV in `queries/` |
+| | `n` / `p` | Next / Previous result page (`l` cycles Page Limit: 500 / 2k / 10k / 50k / All) |
+| | `y` / `Ctrl+C` | Copy selected Results row as TSV to the system clipboard (Excel/Sheets ready) |
+| | `Ctrl+O` | **Export Results Modal:** choose **CSV**, **Parquet**, **JSON**, **NDJSON**, or **Clipboard (TSV)**, **Full Query (`COPY`)** vs **Current Page**, plus an interactive **Directory Picker** (`Ctrl+B` / `F2`) and folder presets (`Ctrl+P`) |
 | **Mouse** | Wheel / `Shift+Wheel` | Vertical and horizontal scrolling in focused pane |
 | | Click | Switch tabs, click `[+ New]` / `[❌ Close]`, toggle `[F3: DB]` / `[F4: Project]`, click `[+ Attach]` |
 
@@ -143,3 +144,20 @@ When launching with declarative `[[attach]]` entries in `duckpack.toml`, offline
 - `🔒 hr_lake (missing QUACK_HR_TOKEN)`
 
 Press **`Enter`** or **`r`** on any placeholder node once the container is up or `.env` is updated to mount it live.
+
+### Non-Blocking Background Queries & Guarded Cancellation (`Esc` → `[y/N]`)
+
+- Standard `SELECT` / DML queries execute on a cloned background DuckDB connection (`conn.try_clone()`) so **only the Results pane** transitions to an animated braille spinner + live elapsed timer (with a `⏳` badge on the running tab).
+- While a query runs, you can keep editing SQL, formatting (`Ctrl+F`), saving (`Ctrl+S`), opening/switching tabs (`Ctrl+T` / `Ctrl+N` / `Ctrl+P`), and browsing **Project Files (`F4`)**. Conflicting DB actions (`F5`, pagination, DB catalog refreshes/attaches, closing the running tab) are safely blocked until the run finishes or is cancelled.
+- Pressing **`Esc`** opens an in-pane **`[y/N]` cancel confirmation** (`y`/`Enter` interrupts DuckDB immediately via `InterruptHandle`; `n`/`Esc` keeps the query running) so accidental `Esc` taps never abort long-running analytical queries.
+- Session-scoped operations (`TEMP` tables/views, `USE`, `SET`, `ATTACH`) automatically run on the primary connection while keeping Explorer, Tabs, and Editor visible.
+
+### Multi-Format Results Export & Directory Picker (`Ctrl+O`)
+
+Press **`Ctrl+O`** to open the interactive **Export Query Results** modal:
+- **Formats:** `CSV`, `Parquet`, `JSON` (pretty array), `NDJSON` (`.jsonl`), or `Clipboard (TSV)` (with header).
+- **Scope:**
+  - **Full Query (`COPY`):** Re-executes the active query wrapped in client-side `COPY (...) TO '<path>' (...)` to export **all rows** (no pagination limit), running on the non-blocking background worker with live spinner & `[y/N]` cancel without clearing your Results grid.
+  - **Current Page:** Instant in-memory export of currently loaded rows (including Parquet).
+- **Location Picker:** Type any directory path (with `~` expansion), press **`Ctrl+P`** to cycle presets (`queries/`, project root, `~/Downloads`, `~`), or press **`Ctrl+B` / `F2`** to open the interactive folder browser (`↑`/`↓` navigate, `Enter` open, `Backspace` up, `Space`/`s` select folder, `.` toggle hidden dirs). Filename extensions update automatically when switching formats, and existing files display an overwrite warning.
+- **Quick Row Copy:** Focus the Results pane and press **`y`** (or `Ctrl+C`) to copy the highlighted row as TSV directly to your clipboard.

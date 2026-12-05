@@ -2483,4 +2483,266 @@ fn test_loading_spinner_formatting_layout_and_duckdb_interrupt() {
         err_msg.contains("INTERRUPT Error") || err_msg.contains("Interrupted"),
         "Unexpected interrupt error message: {err_msg}"
     );
+
+    // 4. Verify [y/N] cancel-confirmation key state transitions
+    assert_eq!(handle_cancel_confirm_key(KeyCode::Char('y')), CancelConfirmAction::ConfirmCancel);
+    assert_eq!(handle_cancel_confirm_key(KeyCode::Char('Y')), CancelConfirmAction::ConfirmCancel);
+    assert_eq!(handle_cancel_confirm_key(KeyCode::Enter), CancelConfirmAction::ConfirmCancel);
+    assert_eq!(handle_cancel_confirm_key(KeyCode::Char('n')), CancelConfirmAction::KeepRunning);
+    assert_eq!(handle_cancel_confirm_key(KeyCode::Char('N')), CancelConfirmAction::KeepRunning);
+    assert_eq!(handle_cancel_confirm_key(KeyCode::Esc), CancelConfirmAction::KeepRunning);
+    assert_eq!(handle_cancel_confirm_key(KeyCode::Char('x')), CancelConfirmAction::Ignore);
+
+    // 5. Verify background query eligibility guard (allows SELECT/DML; blocks TEMP/USE/SET)
+    let bg_conn_primary = Connection::open_in_memory().unwrap();
+    bg_conn_primary
+        .execute_batch("CREATE TABLE items (id INT, label VARCHAR); INSERT INTO items VALUES (1, 'a'), (2, 'b');")
+        .unwrap();
+    assert!(execution::can_run_query_in_background(&bg_conn_primary, "SELECT * FROM items;"));
+    assert!(!execution::can_run_query_in_background(&bg_conn_primary, "CREATE TEMP TABLE t1 (id INT);"));
+    assert!(!execution::can_run_query_in_background(&bg_conn_primary, "USE memory;"));
+    assert!(!execution::can_run_query_in_background(&bg_conn_primary, "SET threads = 2;"));
+
+    // 6. Verify real background query execution on conn.try_clone() + cancellation via InterruptHandle
+    let cloned = bg_conn_primary.try_clone().expect("try_clone should succeed");
+    let temp_dir = std::env::temp_dir().join(format!(
+        "dp_bg_query_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let req = execution::BackgroundQueryRequest {
+        tab_index: 0,
+        query_to_execute: "SELECT id, label FROM items ORDER BY id;".to_string(),
+        target_database: String::new(),
+        active_tab_is_quack: false,
+        remote_quack_alias: None,
+        pagination_limit: 100,
+        pagination_offset: 0,
+        queries_dir: temp_dir.clone(),
+        db_path: ":memory:".to_string(),
+        is_quack: false,
+        is_remote_db: false,
+        quack_disable_ssl: false,
+    };
+    let outcome = execution::execute_background_query(cloned, req);
+    assert_eq!(outcome.column_names, vec!["id", "label"]);
+    assert_eq!(outcome.query_results.len(), 2);
+    assert!(outcome.status_msg.contains("Returned 2 rows"), "got: {}", outcome.status_msg);
+
+    // Verify background heavy query cancellation via InterruptHandle returns clean cancel status
+    let cloned_heavy = bg_conn_primary.try_clone().expect("try_clone heavy");
+    let bg_interrupt = cloned_heavy.interrupt_handle();
+    let stopper2 = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        bg_interrupt.interrupt();
+    });
+    let heavy_req = execution::BackgroundQueryRequest {
+        tab_index: 0,
+        query_to_execute: "SELECT count(*) FROM range(50000000) a, range(100) b;".to_string(),
+        target_database: String::new(),
+        active_tab_is_quack: false,
+        remote_quack_alias: None,
+        pagination_limit: 0,
+        pagination_offset: 0,
+        queries_dir: temp_dir.clone(),
+        db_path: ":memory:".to_string(),
+        is_quack: false,
+        is_remote_db: false,
+        quack_disable_ssl: false,
+    };
+    let heavy_outcome = execution::execute_background_query(cloned_heavy, heavy_req);
+    let _ = stopper2.join();
+    assert_eq!(heavy_outcome.status_msg, "Query cancelled by user.");
+
+    // Once a session TEMP table exists on primary conn, background execution safely yields to primary conn
+    bg_conn_primary.execute_batch("CREATE TEMP TABLE session_tmp (x INT);").unwrap();
+    assert!(!execution::can_run_query_in_background(&bg_conn_primary, "SELECT * FROM session_tmp;"));
+
+    // 7. Verify render_results_loading_pane renders ONLY inside results area without panicking
+    let backend = ratatui::backend::TestBackend::new(100, 30);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    let res_area = Rect::new(25, 16, 75, 10);
+    terminal
+        .draw(|f| {
+            render_results_loading_pane(
+                f,
+                res_area,
+                "Running query",
+                Duration::from_millis(4200),
+                3,
+                true,
+                false,
+                false,
+                None,
+            );
+        })
+        .unwrap();
+    terminal
+        .draw(|f| {
+            render_results_loading_pane(
+                f,
+                res_area,
+                "Running query",
+                Duration::from_millis(4200),
+                3,
+                true,
+                true,
+                false,
+                Some("Tab 1"),
+            );
+        })
+        .unwrap();
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_export_modal_formats_directory_picker_and_page_plus_copy_exports() {
+    use ratatui::crossterm::event::KeyEvent;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "dp_export_modal_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let queries_dir = temp_dir.join("queries");
+    let sub_out = temp_dir.join("exports_sub");
+    std::fs::create_dir_all(&queries_dir).unwrap();
+    std::fs::create_dir_all(&sub_out).unwrap();
+
+    // 1. Modal opens with CSV + FullQuery by default, cycling format updates filename extension
+    let mut modal = ExportModalState::new();
+    modal.open(&queries_dir, &temp_dir, 2, true);
+    assert!(modal.is_open);
+    assert_eq!(modal.format, ExportFormat::Csv);
+    assert_eq!(modal.scope, ExportScope::FullQuery);
+    assert!(modal.filename.ends_with(".csv"));
+
+    // Cycle to Parquet -> extension auto-updates to .parquet
+    modal.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(modal.format, ExportFormat::Parquet);
+    assert!(modal.filename.ends_with(".parquet"));
+
+    // Open interactive directory browser (Ctrl+B), navigate to parent -> enter exports_sub -> Space selects it!
+    modal.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    assert!(modal.browsing_dir);
+    modal.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    let sub_idx = modal
+        .browse_entries
+        .iter()
+        .position(|(lbl, _)| lbl.contains("exports_sub"))
+        .expect("exports_sub should appear in directory picker");
+    modal.browse_state.select(Some(sub_idx));
+    modal.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    modal.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(!modal.browsing_dir);
+    assert!(modal.directory.ends_with("exports_sub"));
+
+    // Render both modal views headlessly to ensure zero layout panics
+    let backend = ratatui::backend::TestBackend::new(110, 32);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| modal.render(f)).unwrap();
+    modal.enter_directory_browser();
+    terminal.draw(|f| modal.render(f)).unwrap();
+    modal.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!modal.browsing_dir);
+
+    // Pressing Enter produces an ExportRequest pointing inside exports_sub/*.parquet
+    let req = modal
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .expect("Enter should return ExportRequest");
+    assert_eq!(req.format, ExportFormat::Parquet);
+    assert_eq!(req.scope, ExportScope::FullQuery);
+    let out_p = req.output_path.unwrap();
+    assert!(out_p.starts_with(&sub_out));
+    assert!(out_p.to_string_lossy().ends_with(".parquet"));
+
+    // 2. Test Current Page exports across CSV, JSON, NDJSON, Parquet, and TSV formatting
+    let cols = vec!["id".to_string(), "note".to_string()];
+    let rows = vec![
+        vec!["1".to_string(), "hello, \"world\"".to_string()],
+        vec!["2".to_string(), "NULL".to_string()],
+    ];
+
+    let csv_path = sub_out.join("page.csv");
+    assert_eq!(
+        write_current_page_export(&cols, &rows, &csv_path, ExportFormat::Csv).unwrap(),
+        2
+    );
+    let csv_txt = std::fs::read_to_string(&csv_path).unwrap();
+    assert!(csv_txt.contains("id,note\n1,\"hello, \"\"world\"\"\"\n2,NULL\n"));
+
+    let json_path = sub_out.join("page.json");
+    write_current_page_export(&cols, &rows, &json_path, ExportFormat::Json).unwrap();
+    let json_txt = std::fs::read_to_string(&json_path).unwrap();
+    assert!(json_txt.contains("\"note\": \"hello, \\\"world\\\"\"") && json_txt.contains("\"note\": null"));
+
+    let ndjson_path = sub_out.join("page.jsonl");
+    write_current_page_export(&cols, &rows, &ndjson_path, ExportFormat::Ndjson).unwrap();
+    let ndjson_lines: Vec<_> = std::fs::read_to_string(&ndjson_path).unwrap().lines().map(|s| s.to_string()).collect();
+    assert_eq!(ndjson_lines.len(), 2);
+
+    let pq_path = sub_out.join("page.parquet");
+    let pq_copy_sql =
+        build_copy_export_sql("SELECT * FROM sales ORDER BY id;", &pq_path, ExportFormat::Parquet)
+            .unwrap();
+    assert!(pq_copy_sql.contains("FORMAT PARQUET"));
+    let json_copy_sql =
+        build_copy_export_sql("SELECT * FROM sales;", &json_path, ExportFormat::Json).unwrap();
+    assert!(json_copy_sql.contains("FORMAT JSON, ARRAY true"));
+    let ndjson_copy_sql =
+        build_copy_export_sql("SELECT * FROM sales;", &ndjson_path, ExportFormat::Ndjson).unwrap();
+    assert!(ndjson_copy_sql.contains("(FORMAT JSON);"));
+
+    let tsv = format_results_as_tsv(&cols, &rows);
+    assert!(tsv.starts_with("id\tnote\n1\thello, \"world\"\n"));
+    assert_eq!(format_row_as_tsv(&rows[0]), "1\thello, \"world\"");
+
+    // 3. Test full-query COPY background export end-to-end (preserving existing results!)
+    let verify_conn = Connection::open_in_memory().unwrap();
+    verify_conn
+        .execute_batch("CREATE TABLE sales (id INT, amt DOUBLE); INSERT INTO sales VALUES (1, 10.5), (2, 20.0), (3, 30.25);")
+        .unwrap();
+    let full_csv = sub_out.join("full_sales.csv");
+    let copy_sql =
+        build_copy_export_sql("SELECT * FROM sales ORDER BY id;", &full_csv, ExportFormat::Csv)
+            .unwrap();
+    let bg_conn = verify_conn.try_clone().unwrap();
+    let outcome = execution::execute_background_copy_export(
+        bg_conn,
+        0,
+        String::new(),
+        false,
+        copy_sql,
+        full_csv.clone(),
+        "CSV",
+        false,
+    );
+    assert!(outcome.preserve_results);
+    assert!(
+        outcome.status_msg.contains("Exported full query (CSV)"),
+        "got: {}",
+        outcome.status_msg
+    );
+    let exported_csv = std::fs::read_to_string(&full_csv).unwrap();
+    assert!(exported_csv.contains("id,amt\n1,10.5\n2,20.0\n3,30.25\n") || exported_csv.contains("1,10.5"));
+
+    // Also verify Parquet page export end-to-end when the parquet extension is available locally
+    if write_current_page_export(&cols, &rows, &pq_path, ExportFormat::Parquet).is_ok() {
+        let pq_cnt: i64 = verify_conn
+            .query_row(
+                &format!("SELECT count(*) FROM read_parquet('{}');", pq_path.display()),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pq_cnt, 2);
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }

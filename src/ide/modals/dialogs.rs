@@ -367,7 +367,11 @@ pub(crate) fn render_help_modal(f: &mut Frame) {
         ]),
         Line::from(vec![
             Span::styled(" Ctrl+E/F5 ", Style::default().fg(Color::Cyan)),
-            Span::raw("Execute Query (or selected text)"),
+            Span::raw("Execute Query in background (or selected text); Esc to cancel [y/N]"),
+        ]),
+        Line::from(vec![
+            Span::styled(" Ctrl+O    ", Style::default().fg(Color::Cyan)),
+            Span::raw("Export Results Modal (CSV, Parquet, JSON, NDJSON, Clipboard + Dir Picker)"),
         ]),
         Line::from(vec![
             Span::styled(" Ctrl+G    ", Style::default().fg(Color::Cyan)),
@@ -444,6 +448,10 @@ pub(crate) fn render_help_modal(f: &mut Frame) {
         Line::from(vec![
             Span::styled(" ◄ / ►     ", Style::default().fg(Color::Cyan)),
             Span::raw("Scroll Columns (in Results pane, Shift+◄/► fast)"),
+        ]),
+        Line::from(vec![
+            Span::styled(" y / Ctrl+C", Style::default().fg(Color::Cyan)),
+            Span::raw("Copy selected Results row as TSV to clipboard (in Results pane)"),
         ]),
         Line::from(vec![
             Span::styled(" Home/End  ", Style::default().fg(Color::Cyan)),
