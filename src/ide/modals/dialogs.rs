@@ -312,172 +312,172 @@ impl ExitConfirmationModalState {
     }
 }
 
-/// Renders the Help overlay popup.
-pub(crate) fn render_help_modal(f: &mut Frame) {
+fn help_section_header(title: &str, color: Color) -> Line<'static> {
+    Line::from(Span::styled(
+        format!(" ▸ {}", title),
+        Style::default().fg(color).add_modifier(Modifier::BOLD),
+    ))
+}
+
+fn help_row(key: &str, desc: &str, key_color: Color) -> Line<'static> {
+    // Fixed 14-char key column + 2-space gutter so keys never collide with descriptions.
+    Line::from(vec![
+        Span::styled(
+            format!("   {:<14}", key),
+            Style::default().fg(key_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(desc.to_string(), Style::default().fg(Color::White)),
+    ])
+}
+
+/// Renders the redesigned, colour-coded, scrollable Help overlay popup and returns `max_help_scroll`.
+/// Uses a clean two-column layout on wide terminals (>= 108 cols) and a scrollable single-column
+/// layout on narrower terminals so shortcut keys and descriptions never collide.
+pub(crate) fn render_help_modal(f: &mut Frame, help_scroll: u16) -> u16 {
+    let area = f.area();
+    let two_col = area.width >= 108;
+    let width = if two_col {
+        area.width.saturating_sub(6).clamp(102, 128)
+    } else {
+        area.width.saturating_sub(4).clamp(56, 86)
+    };
+    let height = area.height.saturating_sub(4).clamp(18, 36);
     let popup_area = Rect {
-        x: f.area().width / 6,
-        y: f.area().height / 6,
-        width: f.area().width * 2 / 3,
-        height: (f.area().height * 2 / 3).max(18),
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
     };
     f.render_widget(ratatui::widgets::Clear, popup_area);
 
-    let help_lines = vec![
-        Line::from(vec![
-            Span::styled(" [?]       ", Style::default().fg(Color::Cyan)),
-            Span::raw("Toggle Help Menu"),
-        ]),
-        Line::from(vec![
-            Span::styled(" F2        ", Style::default().fg(Color::Cyan)),
-            Span::raw("Switch Attached Database for Active Tab"),
-        ]),
+    let left_lines: Vec<Line<'static>> = vec![
+        help_section_header("Navigation & Tabs", Color::Cyan),
+        help_row("Tab / S-Tab", "Cycle focus (Explorer / Editor / Results)", Color::Cyan),
+        help_row("F2", "Switch attached DB for active tab", Color::Cyan),
+        help_row("Ctrl+T / W", "Open new tab / close active tab", Color::Cyan),
+        help_row("Ctrl+N / P", "Switch to next / previous tab", Color::Cyan),
+        help_row("Esc", "Dismiss popup, cancel query [y/N], or quit", Color::Cyan),
+        help_row("?", "Toggle this Help menu", Color::Cyan),
         Line::from(""),
-        Line::from(vec![
-            Span::styled(" F3 / 1    ", Style::default().fg(Color::Yellow)),
-            Span::raw("Switch Explorer to Database Catalog"),
-        ]),
-        Line::from(vec![
-            Span::styled(" F4 / 2    ", Style::default().fg(Color::Yellow)),
-            Span::raw("Switch Explorer to Project Files"),
-        ]),
-        Line::from(vec![
-            Span::styled(" a / n     ", Style::default().fg(Color::Yellow)),
-            Span::raw("New Project Asset (Table, View, Macro, Schema, Query)"),
-        ]),
-        Line::from(vec![
-            Span::styled(" Ctrl+B / v", Style::default().fg(Color::Yellow)),
-            Span::raw("Validate Project Syntax & Dependencies (Shadow DB)"),
-        ]),
-        Line::from(vec![
-            Span::styled(" F6/Ctrl+D ", Style::default().fg(Color::Yellow)),
-            Span::raw("In-IDE Declarative Diff & Apply to Target DB"),
-        ]),
+        help_section_header("Query Execution & Editor", Color::Green),
+        help_row("F5 / Ctrl+E", "Run query in background (or selection)", Color::Green),
+        help_row("Ctrl+O", "Export Results (CSV/Parquet/JSON/TSV + Dir)", Color::Green),
+        help_row("Ctrl+S", "Save active query or project file", Color::Green),
+        help_row("Ctrl+F", "Auto-format SQL in editor", Color::Green),
+        help_row("Ctrl+Space", "SQL & catalog autocomplete", Color::Green),
+        help_row("Ctrl+C / V", "Copy / paste in editor", Color::Green),
+        help_row("-- @remote", "Run statement directly on remote Quack", Color::Green),
         Line::from(""),
-        Line::from(vec![
-            Span::styled(" Ctrl+T    ", Style::default().fg(Color::Cyan)),
-            Span::raw("New Tab"),
-        ]),
-        Line::from(vec![
-            Span::styled(" Ctrl+W    ", Style::default().fg(Color::Cyan)),
-            Span::raw("Close Tab"),
-        ]),
-        Line::from(vec![
-            Span::styled(" Ctrl+N/P  ", Style::default().fg(Color::Cyan)),
-            Span::raw("Next/Prev Tab"),
-        ]),
-        Line::from(vec![
-            Span::styled(" Ctrl+E/F5 ", Style::default().fg(Color::Cyan)),
-            Span::raw("Execute Query in background (or selected text); Esc to cancel [y/N]"),
-        ]),
-        Line::from(vec![
-            Span::styled(" Ctrl+O    ", Style::default().fg(Color::Cyan)),
-            Span::raw("Export Results Modal (CSV, Parquet, JSON, NDJSON, Clipboard + Dir Picker)"),
-        ]),
-        Line::from(vec![
-            Span::styled(" Ctrl+G    ", Style::default().fg(Color::Cyan)),
-            Span::raw("Visualize Schema (Graph)"),
-        ]),
-        Line::from(vec![
-            Span::styled(" Ctrl+A    ", Style::default().fg(Color::Cyan)),
-            Span::raw("Attach Database (DuckDB, SQLite, PG, etc.)"),
-        ]),
-        Line::from(vec![
-            Span::styled(" Ctrl+K    ", Style::default().fg(Color::Cyan)),
-            Span::raw("Cloud Secrets & S3 Buckets (AWS, R2, MinIO)"),
-        ]),
-        Line::from(vec![
-            Span::styled(" Ctrl+U    ", Style::default().fg(Color::Cyan)),
-            Span::raw("Quack RBAC Users, Live Sessions & Post-Start Hook Export"),
-        ]),
-        Line::from(vec![
-            Span::styled(" Ctrl+C/V  ", Style::default().fg(Color::Cyan)),
-            Span::raw("Copy / Paste"),
-        ]),
-        Line::from(vec![
-            Span::styled(" Ctrl+S    ", Style::default().fg(Color::Cyan)),
-            Span::raw("Save Query / Project File"),
-        ]),
-        Line::from(vec![
-            Span::styled(" Ctrl+F    ", Style::default().fg(Color::Cyan)),
-            Span::raw("Format Query"),
-        ]),
-        Line::from(vec![
-            Span::styled(" Ctrl+Space", Style::default().fg(Color::Cyan)),
-            Span::raw("Autocomplete"),
-        ]),
-        Line::from(vec![
-            Span::styled(" n / p / l ", Style::default().fg(Color::Cyan)),
-            Span::raw("Next/Prev Page, 'l' to cycle Page Limit (500/2k/10k/50k/All)"),
-        ]),
-        Line::from(vec![
-            Span::styled(" r / R     ", Style::default().fg(Color::Cyan)),
-            Span::raw("Refresh Explorer (when in Explorer pane)"),
-        ]),
-        Line::from(vec![
-            Span::styled(" W / Alt+W ", Style::default().fg(Color::Cyan)),
-            Span::raw("Cycle Explorer Width (25% -> 35% -> 50%)"),
-        ]),
-        Line::from(vec![
-            Span::styled(" +/- or [/]", Style::default().fg(Color::Cyan)),
-            Span::raw("Resize Explorer Width (in 5% increments)"),
-        ]),
-        Line::from(vec![
-            Span::styled(" ◄ / ► / h/l", Style::default().fg(Color::Cyan)),
-            Span::raw("Scroll Explorer horizontally (Shift: 10 chars, Home: reset)"),
-        ]),
-        Line::from(vec![
-            Span::styled(" q / s     ", Style::default().fg(Color::Cyan)),
-            Span::raw("Query Table / Snapshot (in Explorer pane)"),
-        ]),
-        Line::from(vec![
-            Span::styled(" t         ", Style::default().fg(Color::Cyan)),
-            Span::raw("DuckLake Time-Travel & Snapshot Diff Modal (in Explorer pane)"),
-        ]),
-        Line::from(vec![
-            Span::styled(" e         ", Style::default().fg(Color::Cyan)),
-            Span::raw("Edit Secret / Edit Bucket (in Explorer pane)"),
-        ]),
-        Line::from(vec![
-            Span::styled(" a / n     ", Style::default().fg(Color::Cyan)),
-            Span::raw("Add Asset / Secret / Bucket (in Explorer pane)"),
-        ]),
-        Line::from(vec![
-            Span::styled(" d / Del   ", Style::default().fg(Color::Cyan)),
-            Span::raw("Detach DB / Drop Secret / Remove Bucket (Explorer)"),
-        ]),
-        Line::from(vec![
-            Span::styled(" ◄ / ►     ", Style::default().fg(Color::Cyan)),
-            Span::raw("Scroll Columns (in Results pane, Shift+◄/► fast)"),
-        ]),
-        Line::from(vec![
-            Span::styled(" y / Ctrl+C", Style::default().fg(Color::Cyan)),
-            Span::raw("Copy selected Results row as TSV to clipboard (in Results pane)"),
-        ]),
-        Line::from(vec![
-            Span::styled(" Home/End  ", Style::default().fg(Color::Cyan)),
-            Span::raw("First/Last Column (in Results pane)"),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled(" -- @remote", Style::default().fg(Color::Yellow)),
-            Span::raw("Add at top of query to execute on remote Quack server (e.g. CREATE SECRET)"),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled(" Mouse     ", Style::default().fg(Color::Cyan)),
-            Span::raw("Click tabs/buttons, scroll panes"),
-        ]),
+        help_section_header("Results Grid", Color::LightMagenta),
+        help_row("↑ / ↓ / PgUp", "Scroll rows vertically", Color::LightMagenta),
+        help_row("◄ / ►", "Scroll columns (Shift+◄/► fast)", Color::LightMagenta),
+        help_row("Home / End", "Jump to first / last column", Color::LightMagenta),
+        help_row("n / p / l", "Next/Prev page, 'l' cycle limit (500..All)", Color::LightMagenta),
+        help_row("y / Ctrl+C", "Copy selected row as TSV to clipboard", Color::LightMagenta),
     ];
 
-    let help_paragraph = Paragraph::new(help_lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Help Menu ")
-                .border_style(Style::default().fg(Color::Cyan)),
+    let right_lines: Vec<Line<'static>> = vec![
+        help_section_header("Explorer & Catalogs", Color::Yellow),
+        help_row("F3 / 1", "Database Catalog view", Color::Yellow),
+        help_row("F4 / 2", "Project Files view (with Git status)", Color::Yellow),
+        help_row("Enter / Space", "Expand folder, open file, or retry node", Color::Yellow),
+        help_row("q / s", "Query table or DuckLake snapshot", Color::Yellow),
+        help_row("t", "DuckLake Time-Travel & snapshot diff", Color::Yellow),
+        help_row("r / R", "Refresh Explorer & external DB caches", Color::Yellow),
+        help_row("d / Del", "Detach DB, drop secret, or remove bucket", Color::Yellow),
+        help_row("W / +/- / [/]", "Resize Explorer pane (or Alt+W / Alt+[/])", Color::Yellow),
+        help_row("◄ / ► / h / l", "Scroll Explorer horizontally (Home reset)", Color::Yellow),
+        Line::from(""),
+        help_section_header("Connections, RBAC & Declarative Project", Color::LightBlue),
+        help_row("Ctrl+A", "Attach DB (DuckDB, DuckLake, Quack, PG...)", Color::LightBlue),
+        help_row("Ctrl+K", "Cloud Secrets & S3/R2/MinIO Buckets", Color::LightBlue),
+        help_row("Ctrl+U", "Quack RBAC Users, Sessions & Break-Glass", Color::LightBlue),
+        help_row("Ctrl+G", "Schema Visualizer + Mermaid ERD copy", Color::LightBlue),
+        help_row("a / n", "Add Project Asset / Secret / Bucket", Color::LightBlue),
+        help_row("e", "Edit selected Secret or Cloud Bucket", Color::LightBlue),
+        help_row("Ctrl+B / v", "Validate project syntax (Shadow DB)", Color::LightBlue),
+        help_row("F6 / Ctrl+D", "In-IDE Declarative Diff & Apply", Color::LightBlue),
+        Line::from(""),
+        help_section_header("Mouse", Color::Gray),
+        help_row("Click / Wheel", "Focus panes, switch tabs, copy Status bar", Color::Gray),
+    ];
+
+    let inner_height = popup_area.height.saturating_sub(2) as usize;
+    let max_scroll = if two_col {
+        let tallest = left_lines.len().max(right_lines.len());
+        tallest.saturating_sub(inner_height) as u16
+    } else {
+        let total = left_lines.len() + 1 + right_lines.len();
+        total.saturating_sub(inner_height) as u16
+    };
+    let clamped_scroll = help_scroll.min(max_scroll);
+
+    let title = if max_scroll > 0 {
+        format!(" 🦆 DuckPack Help & Shortcuts (Scroll {}/{}) ", clamped_scroll, max_scroll)
+    } else {
+        " 🦆 DuckPack Help & Shortcuts ".to_string()
+    };
+    let footer = if max_scroll > 0 {
+        " ↑/↓ or j/k / PgUp/PgDn: Scroll  |  Esc / q / ?: Close "
+    } else {
+        " Esc / q / ?: Close "
+    };
+
+    let outer_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(Line::from(title).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)))
+        .title_bottom(
+            Line::from(footer)
+                .style(Style::default().fg(Color::DarkGray))
+                .alignment(Alignment::Center),
         )
-        .alignment(Alignment::Left);
-    f.render_widget(help_paragraph, popup_area);
+        .border_style(Style::default().fg(Color::Cyan))
+        .style(Style::default().bg(Color::Rgb(18, 22, 30)));
+    let inner = outer_block.inner(popup_area);
+    f.render_widget(outer_block, popup_area);
+
+    if two_col {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(49),
+                Constraint::Length(2),
+                Constraint::Percentage(49),
+            ])
+            .split(inner);
+
+        f.render_widget(
+            Paragraph::new(left_lines)
+                .alignment(Alignment::Left)
+                .scroll((clamped_scroll, 0)),
+            cols[0],
+        );
+        // Subtle vertical divider between columns
+        let divider_lines: Vec<Line> = (0..cols[1].height)
+            .map(|_| Line::from(Span::styled("│", Style::default().fg(Color::DarkGray))))
+            .collect();
+        f.render_widget(Paragraph::new(divider_lines), cols[1]);
+        f.render_widget(
+            Paragraph::new(right_lines)
+                .alignment(Alignment::Left)
+                .scroll((clamped_scroll, 0)),
+            cols[2],
+        );
+    } else {
+        let mut combined = left_lines;
+        combined.push(Line::from(""));
+        combined.extend(right_lines);
+        f.render_widget(
+            Paragraph::new(combined)
+                .alignment(Alignment::Left)
+                .scroll((clamped_scroll, 0)),
+            inner,
+        );
+    }
+
+    max_scroll
 }
 
 /// Renders the Schema Visualizer popup and returns `max_schema_scroll`.

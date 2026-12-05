@@ -2744,5 +2744,18 @@ fn test_export_modal_formats_directory_picker_and_page_plus_copy_exports() {
         assert_eq!(pq_cnt, 2);
     }
 
+    // Also verify redesigned Help modal renders cleanly in both 2-column wide & 1-column narrow layouts
+    let wide_backend = ratatui::backend::TestBackend::new(130, 36);
+    let mut wide_term = ratatui::Terminal::new(wide_backend).unwrap();
+    wide_term.draw(|f| {
+        let _ = render_help_modal(f, 0);
+    }).unwrap();
+    let narrow_backend = ratatui::backend::TestBackend::new(80, 22);
+    let mut narrow_term = ratatui::Terminal::new(narrow_backend).unwrap();
+    narrow_term.draw(|f| {
+        let max_s = render_help_modal(f, 0);
+        assert!(max_s > 0, "Narrow help modal should be scrollable");
+    }).unwrap();
+
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

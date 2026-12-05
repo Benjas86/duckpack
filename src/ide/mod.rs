@@ -621,6 +621,8 @@ pub fn run_ide_loop_with_workspace(
     let mut current_status_rect = Rect::default();
     let mut current_exit_dialog_rect = Rect::default();
     let mut show_help = false;
+    let mut help_scroll: u16 = 0;
+    let mut max_help_scroll: u16 = 0;
     let mut show_schema_visualizer = false;
     let mut schema_ascii_tree = String::new();
     let mut schema_scroll = 0;
@@ -1135,7 +1137,7 @@ pub fn run_ide_loop_with_workspace(
                 let dirty_count = tabs.iter().filter(|t| t.is_dirty).count();
                 current_exit_dialog_rect = exit_confirm_modal.render(f, dirty_count);
             } else if show_help {
-                render_help_modal(f);
+                max_help_scroll = render_help_modal(f, help_scroll);
             } else if show_schema_visualizer {
                 max_schema_scroll =
                     render_schema_visualizer_modal(f, &schema_ascii_tree, schema_scroll);
@@ -1980,6 +1982,20 @@ pub fn run_ide_loop_with_workspace(
                     {
                         show_help = false;
                         show_schema_visualizer = false;
+                    } else if show_help {
+                        if key.code == KeyCode::Down || key.code == KeyCode::Char('j') {
+                            help_scroll = (help_scroll + 1).min(max_help_scroll);
+                        } else if key.code == KeyCode::Up || key.code == KeyCode::Char('k') {
+                            help_scroll = help_scroll.saturating_sub(1);
+                        } else if key.code == KeyCode::PageDown {
+                            help_scroll = (help_scroll + 6).min(max_help_scroll);
+                        } else if key.code == KeyCode::PageUp {
+                            help_scroll = help_scroll.saturating_sub(6);
+                        } else if key.code == KeyCode::Home {
+                            help_scroll = 0;
+                        } else if key.code == KeyCode::End {
+                            help_scroll = max_help_scroll;
+                        }
                     } else if show_schema_visualizer {
                         if key.code == KeyCode::Down || key.code == KeyCode::Char('j') {
                             schema_scroll = (schema_scroll + 1).min(max_schema_scroll);
@@ -2002,6 +2018,7 @@ pub fn run_ide_loop_with_workspace(
 
                     if key.code == KeyCode::Char('?') {
                         show_help = true;
+                        help_scroll = 0;
                         continue;
                     }
 
