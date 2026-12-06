@@ -1876,6 +1876,16 @@ pub fn refresh_database_catalog_cache_sql(db_name: &str, db_type: &str) -> Vec<S
     }
 }
 
+/// Invalidates/refreshes cached external metadata for a SINGLE attached catalog (`db_name`)
+/// without touching sibling attached catalogs (used by scoped `r` refresh in Explorer).
+pub fn refresh_single_database_cache(conn: &Connection, db_name: &str, db_type: &str) {
+    for sql in refresh_database_catalog_cache_sql(db_name, db_type) {
+        let _ = conn
+            .query_row(&sql, [], |_| Ok(()))
+            .or_else(|_| conn.execute_batch(&sql));
+    }
+}
+
 /// Refreshes the attached remote database catalog so that the client's internal planner and
 /// explorer immediately see any new tables, views, or schema changes created on the server.
 pub fn refresh_attached_catalog(conn: &Connection, db_path: &str, quack_disable_ssl: bool) {

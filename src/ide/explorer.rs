@@ -663,6 +663,57 @@ pub(crate) fn rebuild_project_nodes(
     items
 }
 
+/// Resolves the database/catalog alias that owns the Explorer node at `selected` (for scoped `r` refresh).
+/// Walks upward from `Column` nodes to their enclosing `Table` / `View` node.
+pub(crate) fn selected_catalog_for_explorer_node(
+    items: &[ExplorerNode],
+    selected: usize,
+) -> Option<String> {
+    let node = items.get(selected)?;
+    match &node.node_type {
+        NodeType::Database { .. } => Some(
+            node.name
+                .strip_prefix("db:")
+                .unwrap_or(&node.name)
+                .to_string(),
+        ),
+        NodeType::Table { database, .. }
+        | NodeType::View { database, .. }
+        | NodeType::Trigger { database, .. } => database.clone(),
+        NodeType::Snapshot { database, .. } => Some(database.clone()),
+        NodeType::Group => {
+            for suffix in [":Tables", ":Views", ":Triggers", ":Snapshots", ":Snapshots:empty", ":Snapshots:loading"] {
+                if let Some(db) = node.name.strip_suffix(suffix) {
+                    if !db.is_empty() {
+                        return Some(db.to_string());
+                    }
+                }
+            }
+            None
+        }
+        NodeType::Column { .. } => {
+            for prev in items[..selected].iter().rev() {
+                match &prev.node_type {
+                    NodeType::Table { database, .. } | NodeType::View { database, .. } => {
+                        return database.clone();
+                    }
+                    NodeType::Database { .. } => {
+                        return Some(
+                            prev.name
+                                .strip_prefix("db:")
+                                .unwrap_or(&prev.name)
+                                .to_string(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn rebuild_explorer_nodes(
     meta: &ExplorerMetadata,
@@ -672,6 +723,7 @@ pub(crate) fn rebuild_explorer_nodes(
     is_quack: bool,
 ) -> Vec<ExplorerNode> {
     let mut cache = ExplorerColumnCache::new();
+    let empty_refreshing = HashSet::new();
     rebuild_explorer_nodes_with_mode(
         meta,
         expanded_groups,
@@ -680,9 +732,11 @@ pub(crate) fn rebuild_explorer_nodes(
         is_quack,
         false,
         &mut cache,
+        &empty_refreshing,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn rebuild_explorer_nodes_with_mode(
     meta: &ExplorerMetadata,
     expanded_groups: &HashSet<String>,
@@ -691,6 +745,7 @@ pub(crate) fn rebuild_explorer_nodes_with_mode(
     is_quack: bool,
     force_multi_db: bool,
     column_cache: &mut ExplorerColumnCache,
+    refreshing_catalogs: &HashSet<String>,
 ) -> Vec<ExplorerNode> {
     let mut items = Vec::new();
 
@@ -702,6 +757,11 @@ pub(crate) fn rebuild_explorer_nodes_with_mode(
             let icon = db_icon(&db.db_type);
             let active_tag = if db.is_active { " [Active]" } else { "" };
             let ro_tag = if db.readonly { " [RO]" } else { "" };
+            let refreshing_tag = if refreshing_catalogs.contains(&db.name.to_ascii_lowercase()) {
+                " [⏳ refreshing...]"
+            } else {
+                ""
+            };
             let type_tag = if db.db_type.eq_ignore_ascii_case("ducklake") {
                 if let Some(ref p) = db.path.as_ref().filter(|s| !s.trim().is_empty()) {
                     let clean_p = crate::engine::redact_connection_credentials(p.trim());
@@ -715,7 +775,10 @@ pub(crate) fn rebuild_explorer_nodes_with_mode(
 
             items.push(ExplorerNode {
                 name: db_key.clone(),
-                display: format!("{} {}{}{}{}", icon, db.name, active_tag, type_tag, ro_tag),
+                display: format!(
+                    "{} {}{}{}{}{}",
+                    icon, db.name, active_tag, type_tag, ro_tag, refreshing_tag
+                ),
                 level: 0,
                 is_expandable: true,
                 is_expanded: is_db_expanded,

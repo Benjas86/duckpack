@@ -237,7 +237,31 @@ enabled = false
   - `🌊 sales_lake [Active]` — mounted and ready to query (auto-expands tables)
   - `⚠️ ops_quack (offline — Enter/r to retry)` — offline server (non-blocking retry on `Enter`/`r`)
   - `🔒 finance_lake (missing QUACK_FINANCE_TOKEN)` — missing env var detected immediately at launch
-- **On-Demand Lazy Catalogs (`lazy = true`):** Add `lazy = true` to any `[[attach]]` (or `[[env.<profile>.attach]]`) entry you only connect to occasionally. It appears immediately in Explorer as `💤 archive_lake (ducklake — Enter to connect)` without delaying startup, and connects asynchronously when you press `Enter` or `r`. Detaching a connected workspace catalog with `d` moves it back to a `💤` lazy node so you can reconnect anytime. (Headless CLI commands like `diff`, `apply`, and `query` still attach enabled catalogs normally.)
+- **On-Demand Lazy Catalogs (`lazy = true` & `[workspace] lazy_by_default = true`):**
+  - Add `lazy = true` to any individual `[[attach]]` (or `[[env.<profile>.attach]]`) entry you only connect to occasionally.
+  - Or set **`lazy_by_default = true`** once under `[workspace]` (optionally overridden per environment under `[env.<profile>]`) so every catalog defaults to lazy **except** your `default = true` primary catalog and any entry explicitly marked `lazy = false` (you can also set `lazy = true` explicitly on a `default = true` catalog to keep all catalogs lazy):
+    ```toml
+    [workspace]
+    lazy_by_default = true
+
+    [[attach]]
+    alias = "sales_lake"
+    type = "ducklake"
+    ...
+    default = true            # Connects automatically at launch
+
+    [[attach]]
+    alias = "finance_lake"
+    type = "ducklake"
+    ...
+    lazy = false              # Explicitly connects eagerly alongside default
+
+    [[attach]]
+    alias = "archive_lake"    # Inherits lazy = true -> 💤 Enter to connect
+    type = "ducklake"
+    ...
+    ```
+  - Lazy catalogs appear immediately in Explorer as `💤 archive_lake (ducklake — Enter to connect)` without delaying startup. Press **`Enter`** or **`r`** on one to connect it in the background, or press **`Shift+A`** to connect **all** lazy catalogs in parallel. Detaching a connected workspace catalog with `d` moves it back to a `💤` lazy node so you can reconnect anytime. (Headless CLI commands like `diff`, `apply`, and `query` still attach enabled catalogs normally.)
 - **Opt-In TUI Round-Trip (`Ctrl+S`):** Inside `Ctrl+A` (Attach Database) and `Ctrl+K` (Cloud Secrets), toggle **`[X] Save to duckpack.toml (Ctrl+S)`** to append/update the entry in `duckpack.toml` (respecting `--env`) and store its secret values in `.env` (`0600` permissions) automatically.
 
 ---

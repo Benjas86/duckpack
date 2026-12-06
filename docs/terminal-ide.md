@@ -83,7 +83,8 @@ duckpack explore --env staging
 | | `Ctrl+U` | **Quack RBAC & Live Session Monitor** (`←`/`→` or `[`/`]` cycles attached Quack & DuckLake-on-Quack servers; read-only server audit view with `[y/N]` break-glass disable/role override, self-lockout protection, and Admin-Only enforcement) |
 | | `d` | **Detach** selected database from session (workspace catalogs become `💤` lazy nodes so you can reconnect anytime) |
 | | `b` | **Cycle Target Catalog** for diff/apply operations |
-| | `r` / `R` | **Refresh Explorer** (also invalidates MSSQL/Postgres/MySQL/MotherDuck/Quack catalog caches & retries failed workspace nodes) |
+| | `r` / `Shift+R` | **Scoped Async Refresh (`r`)** refreshes only the selected catalog in the background (or retries a lazy/offline node); **`Shift+R`** refreshes **all** attached catalogs & external DB caches |
+| | `Shift+A` | **Connect All Lazy** workspace catalogs in parallel (Database mode) |
 | **In-IDE Diff & Apply** | `Space` | Toggle item `[x]` / `[ ]` with automatic dependency locking `[L]` |
 | | `a` | Toggle all eligible items |
 | | `w` | Toggle **Allow Lake Rewrite** (`[OFF/ON]`) for DuckLake copy-and-swap rewrites |
@@ -128,14 +129,16 @@ Each editor tab tracks its own target database context independently:
 - Switching tabs automatically runs `USE "<catalog>"` and scopes `Ctrl+Space` autocomplete suggestions to that catalog first.
 - Press **`F2`** anytime to switch the current tab's database context while keeping full cross-database `JOIN` capability.
 
-### Live External Catalog Refresh (`r`)
+### Live External Catalog Refresh (`r` Scoped vs `Shift+R` All)
 
-Pressing **`r`** in Database mode (or executing DDL) refreshes cached metadata automatically for all attached external engines:
-- **Quack:** `CALL quack_clear_cache();` (in-place refresh preserving per-alias `TOKEN`/`CLIENT_ID`)
-- **MSSQL:** `SELECT mssql_invalidate_cache('<alias>');` + `SELECT mssql_refresh_cache('<alias>');`
-- **PostgreSQL:** `CALL postgres_clear_cache();`
-- **MySQL:** `CALL mysql_clear_cache();`
-- **MotherDuck:** `REFRESH DATABASES;`
+- Pressing **`r`** on a catalog (or any table, view, column, or snapshot inside it) performs a **scoped asynchronous refresh** for **only that catalog** in the background (showing `[⏳ refreshing...]` on that node without freezing the editor or touching sibling catalogs).
+- Pressing **`Shift+R`** runs a **full refresh** across all attached catalogs, macros, queries, secrets, and cloud buckets.
+- External engine caches are invalidated automatically before reloading metadata:
+  - **Quack:** `CALL quack_clear_cache();` (in-place refresh preserving per-alias `TOKEN`/`CLIENT_ID`)
+  - **MSSQL:** `SELECT mssql_invalidate_cache('<alias>');` + `SELECT mssql_refresh_cache('<alias>');`
+  - **PostgreSQL:** `CALL postgres_clear_cache();`
+  - **MySQL:** `CALL mysql_clear_cache();`
+  - **MotherDuck:** `REFRESH DATABASES;`
 
 ### Instant Async Workspace Startup, Lazy Catalogs & Resilient Placeholders
 
@@ -146,7 +149,7 @@ When launching `duckpack explore` with declarative `[[attach]]` entries in `duck
 - `⚠️ ops_quack (offline — Enter/r to retry)` — unreachable server; never blocks other catalogs
 - `🔒 finance_lake (missing QUACK_FINANCE_TOKEN)` — missing env var detected upfront
 
-Press **`Enter`** or **`r`** on any lazy, offline, or missing-env node to connect/retry it asynchronously without freezing the editor.
+Press **`Enter`** or **`r`** on any lazy, offline, or missing-env node to connect/retry it asynchronously without freezing the editor, or press **`Shift+A`** to connect **all** lazy catalogs in parallel (pair with `[workspace] lazy_by_default = true` in `duckpack.toml` for large multi-DuckLake workspaces).
 
 ### Non-Blocking Background Queries & Guarded Cancellation (`Esc` → `[y/N]`)
 

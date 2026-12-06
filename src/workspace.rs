@@ -136,6 +136,10 @@ impl Default for WorkspaceAttachment {
 pub struct WorkspaceConfig {
     pub secrets: Vec<WorkspaceSecret>,
     pub attachments: Vec<WorkspaceAttachment>,
+    /// When `true` (from `[workspace] lazy_by_default = true` or `[env.<profile>]`),
+    /// `[[attach]]` entries without an explicit `lazy` key default to lazy in `duckpack explore`
+    /// unless marked `default = true`.
+    pub lazy_by_default: bool,
 }
 
 /// Pre-validated workspace configuration handed to the interactive IDE so the TUI opens
@@ -431,7 +435,11 @@ fn parse_secret_entry(val: &toml::Value, section_label: &str) -> Result<Workspac
     })
 }
 
-fn parse_attachment_entry(val: &toml::Value, section_label: &str) -> Result<WorkspaceAttachment> {
+fn parse_attachment_entry(
+    val: &toml::Value,
+    section_label: &str,
+    lazy_by_default: bool,
+) -> Result<WorkspaceAttachment> {
     let tbl = val
         .as_table()
         .ok_or_else(|| anyhow::anyhow!("{} entry must be a TOML table.", section_label))?;
@@ -505,7 +513,12 @@ fn parse_attachment_entry(val: &toml::Value, section_label: &str) -> Result<Work
             .unwrap_or(false),
         default: tbl.get("default").and_then(|v| v.as_bool()).unwrap_or(false),
         enabled: tbl.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
-        lazy: tbl.get("lazy").and_then(|v| v.as_bool()).unwrap_or(false),
+        lazy: {
+            let is_default = tbl.get("default").and_then(|v| v.as_bool()).unwrap_or(false);
+            tbl.get("lazy")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(lazy_by_default && !is_default)
+        },
     })
 }
 
@@ -558,6 +571,33 @@ pub fn load_workspace_config(
     let parsed: toml::Value = toml::from_str(&content)
         .with_context(|| format!("Invalid TOML syntax in {}", toml_path.display()))?;
 
+    let mut lazy_by_default = parsed
+        .get("workspace")
+        .and_then(|w| w.get("lazy_by_default"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    if let Some(profile) = env_profile.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some(env_tbl) = parsed
+            .get("env")
+            .and_then(|e| e.get(profile))
+            .and_then(|v| v.as_table())
+        {
+            if let Some(ov) = env_tbl
+                .get("lazy_by_default")
+                .and_then(|v| v.as_bool())
+                .or_else(|| {
+                    env_tbl
+                        .get("workspace")
+                        .and_then(|w| w.get("lazy_by_default"))
+                        .and_then(|v| v.as_bool())
+                })
+            {
+                lazy_by_default = ov;
+            }
+        }
+    }
+
     let mut base_secrets = Vec::new();
     if let Some(arr) = parsed.get("secrets").and_then(|v| v.as_array()) {
         for item in arr {
@@ -568,7 +608,7 @@ pub fn load_workspace_config(
     let mut base_attachments = Vec::new();
     if let Some(arr) = parsed.get("attach").and_then(|v| v.as_array()) {
         for item in arr {
-            base_attachments.push(parse_attachment_entry(item, "[[attach]]")?);
+            base_attachments.push(parse_attachment_entry(item, "[[attach]]", lazy_by_default)?);
         }
     }
 
@@ -589,7 +629,7 @@ pub fn load_workspace_config(
             if let Some(arr) = env_tbl.get("attach").and_then(|v| v.as_array()) {
                 let lbl = format!("[[env.{}.attach]]", profile);
                 for item in arr {
-                    env_attachments.push(parse_attachment_entry(item, &lbl)?);
+                    env_attachments.push(parse_attachment_entry(item, &lbl, lazy_by_default)?);
                 }
             }
         }
@@ -598,6 +638,7 @@ pub fn load_workspace_config(
     Ok(WorkspaceConfig {
         secrets: merge_secrets(base_secrets, env_secrets),
         attachments: merge_attachments(base_attachments, env_attachments),
+        lazy_by_default,
     })
 }
 

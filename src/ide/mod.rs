@@ -17,7 +17,7 @@ pub(crate) use explorer::{
     ExplorerColumnCache, ExplorerMode, NodeType, PendingAttachState, PendingWorkspaceNode,
     compute_ide_diff_for_catalog, db_icon, get_git_branch_and_status, insert_failed_workspace_nodes,
     insert_pending_workspace_nodes, rebuild_explorer_nodes_with_mode, rebuild_project_nodes,
-    render_explorer_node_line,
+    render_explorer_node_line, selected_catalog_for_explorer_node,
 };
 #[cfg(test)]
 pub(crate) use explorer::{
@@ -439,6 +439,7 @@ fn build_db_explorer_items(
     failed_attachments: &[crate::workspace::FailedAttachment],
     ws_spinner_frame: usize,
     column_cache: &mut ExplorerColumnCache,
+    refreshing_catalogs: &HashSet<String>,
 ) -> Vec<explorer::ExplorerNode> {
     let force_multi_db = !pending_attachments.is_empty() || !failed_attachments.is_empty();
     let mut items = rebuild_explorer_nodes_with_mode(
@@ -449,6 +450,7 @@ fn build_db_explorer_items(
         is_quack,
         force_multi_db,
         column_cache,
+        refreshing_catalogs,
     );
     insert_pending_workspace_nodes(&mut items, pending_attachments, ws_spinner_frame);
     insert_failed_workspace_nodes(&mut items, failed_attachments);
@@ -707,6 +709,7 @@ pub fn run_ide_loop_with_deferred_workspace(
     let mut ws_attach_connected: usize = 0;
     let mut ws_attach_in_flight: bool = false;
     let mut ws_snapshots_in_flight: usize = 0;
+    let mut refreshing_catalogs: HashSet<String> = HashSet::new();
     let mut ws_spinner_frame: usize = 0;
     let mut column_cache = ExplorerColumnCache::new();
     let mut ws_secret_warnings: Vec<String> = Vec::new();
@@ -915,6 +918,7 @@ pub fn run_ide_loop_with_deferred_workspace(
         &failed_attachments,
         ws_spinner_frame,
         &mut column_cache,
+        &refreshing_catalogs,
     );
 
     if !explorer_items.is_empty() {
@@ -1119,6 +1123,29 @@ pub fn run_ide_loop_with_deferred_workspace(
                     merge_dictionary_terms(&mut meta, terms);
                     dictionary = meta.dictionary.clone();
                 }
+                execution::WorkspaceAttachEvent::CatalogRefreshed { alias, db_info } => {
+                    refreshing_catalogs.remove(&alias.to_ascii_lowercase());
+                    if let Some(info) = db_info {
+                        let tbl_count = info.tables.len();
+                        let view_count = info.views.len();
+                        merge_database_into_metadata(&mut meta, *info);
+                        sync_active_database_marker(
+                            &mut meta,
+                            &tabs[active_tab_index].target_database,
+                        );
+                        dictionary = meta.dictionary.clone();
+                        autocomplete_matches.clear();
+                        if active_bg_query.is_none() {
+                            status_msg = format!(
+                                "✓ Refreshed catalog '{}' ({} table(s), {} view(s)).",
+                                alias, tbl_count, view_count
+                            );
+                        }
+                    } else if active_bg_query.is_none() {
+                        status_msg = format!("Refreshed catalog '{}'.", alias);
+                    }
+                    ws_ui_dirty = true;
+                }
                 execution::WorkspaceAttachEvent::SnapshotsLoaded { alias, snapshots } => {
                     ws_snapshots_in_flight = ws_snapshots_in_flight.saturating_sub(1);
                     let count = snapshots.len();
@@ -1190,7 +1217,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                             parts.push(format!("⚠️ {}", fail_bits.join(", ")));
                         }
                         if lazy_count > 0 {
-                            parts.push(format!("{} lazy (Enter to connect)", lazy_count));
+                            parts.push(format!("{} lazy (Enter / Shift+A)", lazy_count));
                         }
                         if !ws_secret_warnings.is_empty() {
                             parts.push(format!(
@@ -1226,6 +1253,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                 &failed_attachments,
                 ws_spinner_frame,
                 &mut column_cache,
+                &refreshing_catalogs,
             );
             if let Some(ref key) = prev_key {
                 if let Some(found) = explorer_items.iter().position(|n| n.name == *key) {
@@ -1264,6 +1292,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                     &failed_attachments,
                     ws_spinner_frame,
                     &mut column_cache,
+                    &refreshing_catalogs,
                 );
             }
             if let Some(sel) = prev_selected {
@@ -1853,6 +1882,7 @@ pub fn run_ide_loop_with_deferred_workspace(
             || ws_attach_in_flight
             || has_connecting_workspace
             || ws_snapshots_in_flight > 0
+            || !refreshing_catalogs.is_empty()
         {
             if event::poll(Duration::from_millis(80))? {
                 event::read()?
@@ -1993,6 +2023,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                                 &failed_attachments,
                                 ws_spinner_frame,
                                 &mut column_cache,
+                                &refreshing_catalogs,
                             );
                             explorer_state.select(Some(0));
                             status_msg = "Switched to Database Catalog view".to_string();
@@ -2663,6 +2694,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                             &failed_attachments,
                             ws_spinner_frame,
                             &mut column_cache,
+                            &refreshing_catalogs,
                         );
                         explorer_state.select(Some(0));
                         status_msg = "Switched to Database Catalog view".to_string();
@@ -2974,6 +3006,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                                     &failed_attachments,
                                     ws_spinner_frame,
                                     &mut column_cache,
+                                    &refreshing_catalogs,
                                 );
                                 explorer_state.select(Some(0));
                                 status_msg = "Switched to Database Catalog view".to_string();
@@ -2989,6 +3022,101 @@ pub fn run_ide_loop_with_deferred_workspace(
                                 );
                                 explorer_state.select(Some(0));
                                 status_msg = "Switched to Project Files view".to_string();
+                            } else if key.code == KeyCode::Char('A') {
+                                if explorer_mode == ExplorerMode::Project {
+                                    let selected_node = explorer_state
+                                        .selected()
+                                        .and_then(|idx| explorer_items.get(idx));
+                                    new_asset_modal.open_for_node(selected_node);
+                                } else if active_bg_query.is_some() {
+                                    status_msg = "Query running — press Esc to cancel before connecting lazy catalogs.".to_string();
+                                } else {
+                                    let lazy_entries: Vec<crate::workspace::WorkspaceAttachment> =
+                                        pending_attachments
+                                            .iter()
+                                            .filter(|p| p.state == PendingAttachState::Lazy)
+                                            .map(|p| p.entry.clone())
+                                            .collect();
+                                    if lazy_entries.is_empty() {
+                                        status_msg = "No lazy workspace catalogs waiting (press 'a' or Ctrl+A to attach a new DB).".to_string();
+                                    } else {
+                                        if ws_attach_worker.is_none() {
+                                            if let Ok(w) = execution::WorkspaceAttachWorker::spawn(
+                                                conn,
+                                                project_dir.clone(),
+                                                env_profile.map(String::from),
+                                                is_quack,
+                                            ) {
+                                                ws_attach_worker = Some(w);
+                                            }
+                                        }
+                                        let mut batch_to_send = Vec::new();
+                                        let mut connecting_slots = 0usize;
+                                        for entry in lazy_entries {
+                                            let missing = crate::workspace::check_missing_env_vars(
+                                                &entry,
+                                                project_dir,
+                                                env_profile,
+                                            );
+                                            if !missing.is_empty() {
+                                                pending_attachments.retain(|p| {
+                                                    !p.entry.alias.eq_ignore_ascii_case(&entry.alias)
+                                                });
+                                                failed_attachments.push(
+                                                    crate::workspace::FailedAttachment {
+                                                        alias: entry.alias.clone(),
+                                                        attach_type: entry.attach_type.clone(),
+                                                        kind: crate::workspace::AttachmentIssueKind::MissingEnv(missing),
+                                                        entry,
+                                                    },
+                                                );
+                                            } else {
+                                                if let Some(p) = pending_attachments
+                                                    .iter_mut()
+                                                    .find(|p| p.entry.alias.eq_ignore_ascii_case(&entry.alias))
+                                                {
+                                                    p.state = if connecting_slots < 6 {
+                                                        connecting_slots += 1;
+                                                        PendingAttachState::Connecting
+                                                    } else {
+                                                        PendingAttachState::Waiting
+                                                    };
+                                                }
+                                                batch_to_send.push(entry);
+                                            }
+                                        }
+                                        if !batch_to_send.is_empty() {
+                                            let batch_len = batch_to_send.len();
+                                            if let Some(worker) = ws_attach_worker.as_ref() {
+                                                if worker.send(execution::WorkspaceAttachCmd::AttachBatch {
+                                                    entries: batch_to_send,
+                                                }) {
+                                                    ws_attach_in_flight = true;
+                                                    ws_attach_total =
+                                                        ws_attach_total.saturating_add(batch_len);
+                                                    status_msg = format!(
+                                                        "⏳ Connecting {} lazy catalog(s) in parallel...",
+                                                        batch_len
+                                                    );
+                                                }
+                                            }
+                                        } else {
+                                            status_msg = "⚠️ Lazy catalogs are missing required environment variables.".to_string();
+                                        }
+                                        explorer_items = build_db_explorer_items(
+                                            &meta,
+                                            &expanded_groups,
+                                            &expanded_tables,
+                                            conn,
+                                            is_quack,
+                                            &pending_attachments,
+                                            &failed_attachments,
+                                            ws_spinner_frame,
+                                            &mut column_cache,
+                                            &refreshing_catalogs,
+                                        );
+                                    }
+                                }
                             } else if key.code == KeyCode::Char('a')
                                 || key.code == KeyCode::Char('n')
                             {
@@ -3049,6 +3177,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                             } else if key.code == KeyCode::Char('r')
                                 || key.code == KeyCode::Char('R')
                             {
+                                let force_full_refresh = key.code == KeyCode::Char('R');
                                 if explorer_mode == ExplorerMode::Project {
                                     let (b, st) = get_git_branch_and_status(project_dir);
                                     git_branch = b;
@@ -3063,26 +3192,46 @@ pub fn run_ide_loop_with_deferred_workspace(
                                 } else if active_bg_query.is_some() {
                                     status_msg = "Query running — press Esc to cancel before refreshing database catalog.".to_string();
                                 } else {
-                                    let selected_ws_retry = explorer_state
-                                        .selected()
-                                        .and_then(|idx| explorer_items.get(idx))
-                                        .and_then(|node| match &node.node_type {
-                                            NodeType::FailedAttachment { alias, .. } => {
-                                                failed_attachments
+                                    let selected_ws_retry = if force_full_refresh {
+                                        None
+                                    } else {
+                                        explorer_state
+                                            .selected()
+                                            .and_then(|idx| explorer_items.get(idx))
+                                            .and_then(|node| match &node.node_type {
+                                                NodeType::FailedAttachment { alias, .. } => {
+                                                    failed_attachments
+                                                        .iter()
+                                                        .find(|f| f.alias.eq_ignore_ascii_case(alias))
+                                                        .map(|f| (f.entry.clone(), true))
+                                                }
+                                                NodeType::PendingAttachment {
+                                                    alias,
+                                                    state: PendingAttachState::Lazy,
+                                                    ..
+                                                } => pending_attachments
                                                     .iter()
-                                                    .find(|f| f.alias.eq_ignore_ascii_case(alias))
-                                                    .map(|f| (f.entry.clone(), true))
-                                            }
-                                            NodeType::PendingAttachment {
-                                                alias,
-                                                state: PendingAttachState::Lazy,
-                                                ..
-                                            } => pending_attachments
-                                                .iter()
-                                                .find(|p| p.entry.alias.eq_ignore_ascii_case(alias))
-                                                .map(|p| (p.entry.clone(), false)),
-                                            _ => None,
-                                        });
+                                                    .find(|p| p.entry.alias.eq_ignore_ascii_case(alias))
+                                                    .map(|p| (p.entry.clone(), false)),
+                                                _ => None,
+                                            })
+                                    };
+                                    let scoped_db = if force_full_refresh || selected_ws_retry.is_some() {
+                                        None
+                                    } else {
+                                        explorer_state
+                                            .selected()
+                                            .and_then(|idx| {
+                                                selected_catalog_for_explorer_node(&explorer_items, idx)
+                                            })
+                                            .and_then(|alias| {
+                                                meta.databases
+                                                    .iter()
+                                                    .find(|d| d.name.eq_ignore_ascii_case(&alias))
+                                                    .map(|d| (d.name.clone(), d.db_type.clone(), d.snapshots_loaded))
+                                            })
+                                    };
+
                                     if let Some((entry, reload_env)) = selected_ws_retry {
                                         status_msg = enqueue_single_workspace_attach(
                                             entry,
@@ -3106,11 +3255,64 @@ pub fn run_ide_loop_with_deferred_workspace(
                                             &failed_attachments,
                                             ws_spinner_frame,
                                             &mut column_cache,
+                                            &refreshing_catalogs,
                                         );
+                                    } else if let Some((alias, db_type, include_snapshots)) = scoped_db {
+                                        // Scoped async per-catalog refresh (`r`) — leaves sibling catalogs untouched!
+                                        column_cache.retain(|(db, _, _), _| {
+                                            !db.eq_ignore_ascii_case(&alias)
+                                        });
+                                        if ws_attach_worker.is_none() {
+                                            if let Ok(w) = execution::WorkspaceAttachWorker::spawn(
+                                                conn,
+                                                project_dir.clone(),
+                                                env_profile.map(String::from),
+                                                is_quack,
+                                            ) {
+                                                ws_attach_worker = Some(w);
+                                            }
+                                        }
+                                        if let Some(worker) = ws_attach_worker.as_ref() {
+                                            if worker.send(execution::WorkspaceAttachCmd::RefreshCatalog {
+                                                alias: alias.clone(),
+                                                db_type,
+                                                include_snapshots,
+                                            }) {
+                                                refreshing_catalogs.insert(alias.to_ascii_lowercase());
+                                                status_msg = format!(
+                                                    "⏳ Refreshing '{}' in background... (Shift+R refreshes all)",
+                                                    alias
+                                                );
+                                                explorer_items = build_db_explorer_items(
+                                                    &meta,
+                                                    &expanded_groups,
+                                                    &expanded_tables,
+                                                    conn,
+                                                    is_quack,
+                                                    &pending_attachments,
+                                                    &failed_attachments,
+                                                    ws_spinner_frame,
+                                                    &mut column_cache,
+                                                    &refreshing_catalogs,
+                                                );
+                                            } else {
+                                                refresh_attached_catalog(conn, db_path, quack_disable_ssl);
+                                                trigger_explorer_refresh = true;
+                                                status_msg = "Explorer refreshed.".to_string();
+                                            }
+                                        } else {
+                                            refresh_attached_catalog(conn, db_path, quack_disable_ssl);
+                                            trigger_explorer_refresh = true;
+                                            status_msg = "Explorer refreshed.".to_string();
+                                        }
                                     } else {
                                         refresh_attached_catalog(conn, db_path, quack_disable_ssl);
                                         trigger_explorer_refresh = true;
-                                        status_msg = "Explorer refreshed.".to_string();
+                                        status_msg = if force_full_refresh {
+                                            "All attached catalogs refreshed.".to_string()
+                                        } else {
+                                            "Explorer refreshed.".to_string()
+                                        };
                                     }
                                 }
                             } else if key.code == KeyCode::Char('q')
@@ -4031,6 +4233,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                                 &failed_attachments,
                                 ws_spinner_frame,
                                 &mut column_cache,
+                                &refreshing_catalogs,
                             );
                             (m, items)
                         },
@@ -4096,6 +4299,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                                 &failed_attachments,
                                 ws_spinner_frame,
                                 &mut column_cache,
+                                &refreshing_catalogs,
                             );
                             explorer_state
                                 .select(Some(selected.min(explorer_items.len().saturating_sub(1))));
@@ -4190,6 +4394,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                                     &failed_attachments,
                                     ws_spinner_frame,
                                     &mut column_cache,
+                                    &refreshing_catalogs,
                                 );
                                 explorer_state.select(Some(
                                     selected.min(explorer_items.len().saturating_sub(1)),
@@ -4230,6 +4435,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                                 &failed_attachments,
                                 ws_spinner_frame,
                                 &mut column_cache,
+                                &refreshing_catalogs,
                             );
                             explorer_state
                                 .select(Some(selected.min(explorer_items.len().saturating_sub(1))));
@@ -4319,6 +4525,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                                         &failed_attachments,
                                         ws_spinner_frame,
                                         &mut column_cache,
+                                        &refreshing_catalogs,
                                     );
                                     explorer_state.select(Some(
                                         selected.min(explorer_items.len().saturating_sub(1)),
@@ -4366,6 +4573,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                                     &failed_attachments,
                                     ws_spinner_frame,
                                     &mut column_cache,
+                                    &refreshing_catalogs,
                                 );
                                 explorer_state.select(Some(
                                     selected.min(explorer_items.len().saturating_sub(1)),
@@ -4398,6 +4606,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                                 &failed_attachments,
                                 ws_spinner_frame,
                                 &mut column_cache,
+                                &refreshing_catalogs,
                             );
                             explorer_state
                                 .select(Some(selected.min(explorer_items.len().saturating_sub(1))));
@@ -4420,6 +4629,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                                     &failed_attachments,
                                     ws_spinner_frame,
                                     &mut column_cache,
+                                    &refreshing_catalogs,
                                 );
                                 explorer_state.select(Some(
                                     selected.min(explorer_items.len().saturating_sub(1)),

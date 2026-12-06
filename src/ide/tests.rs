@@ -2869,6 +2869,7 @@ lazy = true
         },
     ];
     let mut col_cache = ExplorerColumnCache::new();
+    let empty_refreshing = HashSet::new();
     let mut items = rebuild_explorer_nodes_with_mode(
         &initial_meta,
         &HashSet::new(),
@@ -2877,6 +2878,7 @@ lazy = true
         false,
         true,
         &mut col_cache,
+        &empty_refreshing,
     );
     insert_pending_workspace_nodes(&mut items, &pending, 0);
     assert!(items.iter().any(|n| {
@@ -3007,6 +3009,7 @@ lazy = true
         false,
         true,
         &mut col_cache,
+        &empty_refreshing,
     );
     assert!(nodes_cached.iter().any(|n| n.name == "total"));
     assert!(
@@ -3041,6 +3044,7 @@ lazy = true
         false,
         true,
         &mut col_cache,
+        &empty_refreshing,
     );
     assert!(lake_nodes
         .iter()
@@ -3088,6 +3092,194 @@ lazy = true
         )
         .unwrap();
     assert_eq!(count, 4);
+
+    worker.shutdown();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_scoped_async_catalog_refresh_and_lazy_by_default_batch_connect() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp_dir = std::env::temp_dir().join(format!("duckpack_scoped_ref_{}", ts));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let primary_db = temp_dir.join("primary.duckdb");
+    let lake_a = temp_dir.join("lake_a.duckdb");
+    let lake_b = temp_dir.join("lake_b.duckdb");
+    let eager_sec = temp_dir.join("eager_sec.duckdb");
+    {
+        Connection::open(&primary_db)
+            .unwrap()
+            .execute_batch("CREATE TABLE t_primary (id INT);")
+            .unwrap();
+        Connection::open(&lake_a)
+            .unwrap()
+            .execute_batch("CREATE TABLE t_a (id INT);")
+            .unwrap();
+        Connection::open(&lake_b)
+            .unwrap()
+            .execute_batch("CREATE TABLE t_b (id INT);")
+            .unwrap();
+        Connection::open(&eager_sec)
+            .unwrap()
+            .execute_batch("CREATE TABLE t_eager (id INT);")
+            .unwrap();
+    }
+
+    // 1. Verify [workspace] lazy_by_default = true + default auto-eager + explicit lazy = false + env override
+    let toml_content = format!(
+        r#"[project]
+name = "lazy_default_ws"
+
+[workspace]
+lazy_by_default = true
+
+[[attach]]
+alias = "primary_db"
+type = "duckdb"
+path = "{}"
+default = true
+
+[[attach]]
+alias = "eager_sec"
+type = "duckdb"
+path = "{}"
+lazy = false
+
+[[attach]]
+alias = "lake_a"
+type = "duckdb"
+path = "{}"
+
+[[attach]]
+alias = "lake_b"
+type = "duckdb"
+path = "{}"
+
+[env.dev]
+lazy_by_default = false
+"#,
+        primary_db.to_string_lossy().replace('\\', "/"),
+        eager_sec.to_string_lossy().replace('\\', "/"),
+        lake_a.to_string_lossy().replace('\\', "/"),
+        lake_b.to_string_lossy().replace('\\', "/"),
+    );
+    std::fs::write(temp_dir.join("duckpack.toml"), toml_content).unwrap();
+
+    let cfg_default = crate::workspace::load_workspace_config(&temp_dir, None).unwrap();
+    assert!(cfg_default.lazy_by_default);
+    assert!(!cfg_default.attachments[0].lazy, "default=true should connect eagerly unless lazy=true");
+    assert!(!cfg_default.attachments[1].lazy, "explicit lazy=false should override lazy_by_default");
+    assert!(cfg_default.attachments[2].lazy, "lake_a should inherit lazy_by_default=true");
+    assert!(cfg_default.attachments[3].lazy, "lake_b should inherit lazy_by_default=true");
+
+    let cfg_dev = crate::workspace::load_workspace_config(&temp_dir, Some("dev")).unwrap();
+    assert!(!cfg_dev.lazy_by_default);
+    assert!(
+        cfg_dev.attachments.iter().all(|a| !a.lazy),
+        "[env.dev] lazy_by_default=false should make all inherited attachments eager"
+    );
+
+    // 2. Verify AttachBatch connects all lazy catalogs in parallel & RefreshCatalog updates a single catalog
+    let conn = Connection::open_in_memory().unwrap();
+    let worker =
+        execution::WorkspaceAttachWorker::spawn(&conn, temp_dir.clone(), None, false).unwrap();
+
+    let lazy_batch: Vec<_> = cfg_default
+        .attachments
+        .iter()
+        .filter(|a| a.lazy)
+        .cloned()
+        .collect();
+    assert_eq!(lazy_batch.len(), 2);
+    assert!(worker.send(execution::WorkspaceAttachCmd::AttachBatch {
+        entries: lazy_batch,
+    }));
+
+    let mut meta = load_explorer_metadata_with_options(&conn, &temp_dir, false, false, false);
+    let mut connected_lazy = HashSet::new();
+    let mut batch_idle = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !batch_idle && std::time::Instant::now() < deadline {
+        if let Ok(ev) = worker.ev_rx.recv_timeout(Duration::from_millis(500)) {
+            match ev {
+                execution::WorkspaceAttachEvent::Connected { alias, db_info, .. } => {
+                    merge_database_into_metadata(&mut meta, *db_info);
+                    connected_lazy.insert(alias);
+                }
+                execution::WorkspaceAttachEvent::BatchIdle => batch_idle = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(batch_idle);
+    assert!(connected_lazy.contains("lake_a") && connected_lazy.contains("lake_b"));
+
+    // Create a brand new table in lake_a and run SCOPED RefreshCatalog for ONLY lake_a
+    conn.execute_batch("CREATE TABLE lake_a.main.t_a_new (x INT);")
+        .unwrap();
+    assert!(worker.send(execution::WorkspaceAttachCmd::RefreshCatalog {
+        alias: "lake_a".to_string(),
+        db_type: "duckdb".to_string(),
+        include_snapshots: false,
+    }));
+
+    let mut refreshed_a = false;
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(5);
+    while !refreshed_a && std::time::Instant::now() < deadline2 {
+        if let Ok(ev) = worker.ev_rx.recv_timeout(Duration::from_millis(500)) {
+            if let execution::WorkspaceAttachEvent::CatalogRefreshed {
+                alias,
+                db_info: Some(info),
+            } = ev
+            {
+                assert_eq!(alias, "lake_a");
+                assert!(info.tables.iter().any(|t| t.name == "t_a_new"));
+                merge_database_into_metadata(&mut meta, *info);
+                refreshed_a = true;
+            }
+        }
+    }
+    assert!(refreshed_a, "Scoped RefreshCatalog should discover new table in lake_a");
+
+    // 3. Verify selected_catalog_for_explorer_node & [⏳ refreshing...] badge rendering
+    let mut exp_groups = HashSet::new();
+    exp_groups.insert("db:lake_a".to_string());
+    exp_groups.insert("lake_a:Tables".to_string());
+    let mut exp_tables = HashSet::new();
+    exp_tables.insert("lake_a.main.t_a_new".to_string());
+    let mut col_cache = ExplorerColumnCache::new();
+    let mut refreshing = HashSet::new();
+    refreshing.insert("lake_a".to_string());
+    let nodes = rebuild_explorer_nodes_with_mode(
+        &meta,
+        &exp_groups,
+        &exp_tables,
+        &conn,
+        false,
+        true,
+        &mut col_cache,
+        &refreshing,
+    );
+    let db_idx = nodes.iter().position(|n| n.name == "db:lake_a").unwrap();
+    let grp_idx = nodes.iter().position(|n| n.name == "lake_a:Tables").unwrap();
+    let tbl_idx = nodes.iter().position(|n| n.name == "t_a_new").unwrap();
+    let col_idx = nodes.iter().position(|n| n.name == "x").unwrap();
+
+    assert!(
+        nodes[db_idx].display.contains("refreshing..."),
+        "Refreshing catalog should display live badge: {}",
+        nodes[db_idx].display
+    );
+    assert_eq!(selected_catalog_for_explorer_node(&nodes, db_idx).as_deref(), Some("lake_a"));
+    assert_eq!(selected_catalog_for_explorer_node(&nodes, grp_idx).as_deref(), Some("lake_a"));
+    assert_eq!(selected_catalog_for_explorer_node(&nodes, tbl_idx).as_deref(), Some("lake_a"));
+    assert_eq!(selected_catalog_for_explorer_node(&nodes, col_idx).as_deref(), Some("lake_a"));
 
     worker.shutdown();
     let _ = std::fs::remove_dir_all(&temp_dir);
