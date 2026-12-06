@@ -14,14 +14,16 @@ pub use editor::{
     calculate_status_height, get_clipboard_text, handle_sql_error_position, set_clipboard_text,
 };
 pub(crate) use explorer::{
-    ExplorerMode, NodeType, compute_ide_diff_for_catalog, db_icon,
-    get_git_branch_and_status, insert_failed_workspace_nodes, rebuild_explorer_nodes,
-    rebuild_project_nodes, render_explorer_node_line,
+    ExplorerColumnCache, ExplorerMode, NodeType, PendingAttachState, PendingWorkspaceNode,
+    compute_ide_diff_for_catalog, db_icon, get_git_branch_and_status, insert_failed_workspace_nodes,
+    insert_pending_workspace_nodes, rebuild_explorer_nodes_with_mode, rebuild_project_nodes,
+    render_explorer_node_line,
 };
 #[cfg(test)]
 pub(crate) use explorer::{
-    ExplorerNode, ProjectCategory, apply_ide_diff, column_data_type_style, compute_ide_diff, format_column_display,
-    generate_asset_boilerplate, get_asset_file_path,
+    ExplorerNode, ProjectCategory, apply_ide_diff, column_data_type_style, compute_ide_diff,
+    format_column_display, generate_asset_boilerplate, get_asset_file_path,
+    rebuild_explorer_nodes,
 };
 pub(crate) use modals::{
     AddBucketModalState, AttachModalState, DatabasePickerModalState, ExitConfirmationModalState,
@@ -426,17 +428,153 @@ fn open_query_in_tabs(
     tabs[*active_tab_index].load_content(&query, None);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_db_explorer_items(
     meta: &ExplorerMetadata,
     expanded_groups: &HashSet<String>,
     expanded_tables: &HashSet<String>,
     conn: &Connection,
     is_quack: bool,
+    pending_attachments: &[PendingWorkspaceNode],
     failed_attachments: &[crate::workspace::FailedAttachment],
+    ws_spinner_frame: usize,
+    column_cache: &mut ExplorerColumnCache,
 ) -> Vec<explorer::ExplorerNode> {
-    let mut items = rebuild_explorer_nodes(meta, expanded_groups, expanded_tables, conn, is_quack);
+    let force_multi_db = !pending_attachments.is_empty() || !failed_attachments.is_empty();
+    let mut items = rebuild_explorer_nodes_with_mode(
+        meta,
+        expanded_groups,
+        expanded_tables,
+        conn,
+        is_quack,
+        force_multi_db,
+        column_cache,
+    );
+    insert_pending_workspace_nodes(&mut items, pending_attachments, ws_spinner_frame);
     insert_failed_workspace_nodes(&mut items, failed_attachments);
     items
+}
+
+/// Ensures `meta.active_database` and `DatabaseInfo::is_active` match the main connection's active catalog
+/// even when metadata was refreshed on a cloned background connection.
+fn sync_active_database_marker(meta: &mut ExplorerMetadata, active_db: &str) {
+    if meta
+        .databases
+        .iter()
+        .any(|d| d.name.eq_ignore_ascii_case(active_db))
+    {
+        meta.active_database = active_db.to_string();
+        for db in &mut meta.databases {
+            db.is_active = db.name.eq_ignore_ascii_case(active_db);
+        }
+        meta.databases.sort_by(|a, b| {
+            if a.is_active && !b.is_active {
+                std::cmp::Ordering::Less
+            } else if !a.is_active && b.is_active {
+                std::cmp::Ordering::Greater
+            } else {
+                a.name.cmp(&b.name)
+            }
+        });
+        refresh_active_flat_lists(meta);
+    }
+}
+
+/// Ensures a DuckLake database's snapshots are loaded on-demand (e.g. before opening Time-Travel `t`).
+fn ensure_ducklake_snapshots_loaded(
+    meta: &mut ExplorerMetadata,
+    db_name: &str,
+    conn: &Connection,
+    is_quack: bool,
+) {
+    if let Some(db) = meta
+        .databases
+        .iter_mut()
+        .find(|d| d.name.eq_ignore_ascii_case(db_name))
+    {
+        if !db.snapshots_loaded && db.db_type.eq_ignore_ascii_case("ducklake") {
+            db.snapshots = load_ducklake_snapshots(conn, &db.name, is_quack);
+            db.snapshots_loaded = true;
+            refresh_active_flat_lists(meta);
+        }
+    }
+}
+
+/// Enqueues a single workspace catalog (lazy or failed) onto the background attach worker so
+/// connecting or retrying never blocks the TUI. Falls back synchronously if cloning fails.
+#[allow(clippy::too_many_arguments)]
+fn enqueue_single_workspace_attach(
+    entry: crate::workspace::WorkspaceAttachment,
+    reload_env_and_secrets: bool,
+    ws_attach_worker: &mut Option<execution::WorkspaceAttachWorker>,
+    ws_attach_in_flight: &mut bool,
+    pending_attachments: &mut Vec<PendingWorkspaceNode>,
+    failed_attachments: &mut Vec<crate::workspace::FailedAttachment>,
+    conn: &Connection,
+    project_dir: &std::path::Path,
+    env_profile: Option<&str>,
+    is_quack: bool,
+) -> String {
+    let alias = entry.alias.clone();
+    if ws_attach_worker.is_none() {
+        if let Ok(w) = execution::WorkspaceAttachWorker::spawn(
+            conn,
+            project_dir.to_path_buf(),
+            env_profile.map(String::from),
+            is_quack,
+        ) {
+            *ws_attach_worker = Some(w);
+        }
+    }
+
+    if let Some(worker) = ws_attach_worker.as_ref() {
+        failed_attachments.retain(|f| !f.alias.eq_ignore_ascii_case(&alias));
+        let next_state = if *ws_attach_in_flight {
+            PendingAttachState::Waiting
+        } else {
+            PendingAttachState::Connecting
+        };
+        if let Some(existing) = pending_attachments
+            .iter_mut()
+            .find(|p| p.entry.alias.eq_ignore_ascii_case(&alias))
+        {
+            existing.state = next_state;
+        } else {
+            pending_attachments.push(PendingWorkspaceNode {
+                entry: entry.clone(),
+                state: next_state,
+            });
+        }
+        *ws_attach_in_flight = true;
+        if worker.send(execution::WorkspaceAttachCmd::AttachSingle {
+            entry: entry.clone(),
+            reload_env_and_secrets,
+            select_as_active: true,
+        }) {
+            return format!("⏳ Connecting workspace catalog '{}' in background...", alias);
+        }
+    }
+
+    // Synchronous fallback only if connection cloning is unavailable
+    let mut tmp_failed = vec![crate::workspace::FailedAttachment {
+        alias: alias.clone(),
+        attach_type: entry.attach_type.clone(),
+        kind: crate::workspace::AttachmentIssueKind::ConnectionFailed(String::new()),
+        entry,
+    }];
+    let (ok, msg) = retry_failed_workspace_attachment(
+        &alias,
+        &mut tmp_failed,
+        conn,
+        project_dir,
+        env_profile,
+    );
+    pending_attachments.retain(|p| !p.entry.alias.eq_ignore_ascii_case(&alias));
+    failed_attachments.retain(|f| !f.alias.eq_ignore_ascii_case(&alias));
+    if !ok {
+        failed_attachments.extend(tmp_failed);
+    }
+    msg
 }
 
 fn retry_failed_workspace_attachment(
@@ -503,6 +641,32 @@ pub fn run_ide_loop_with_workspace(
     env_profile: Option<&str>,
     workspace_report: Option<crate::workspace::WorkspaceApplyReport>,
 ) -> Result<()> {
+    run_ide_loop_with_deferred_workspace(
+        terminal,
+        conn,
+        project_dir,
+        db_path,
+        quack_disable_ssl,
+        env_profile,
+        workspace_report,
+        None,
+    )
+}
+
+/// Fast-boot IDE entrypoint that opens the TUI immediately and attaches declarative workspace
+/// `[[secrets]]` and `[[attach]]` catalogs asynchronously in the background (with live
+/// connecting / waiting / lazy status indicators in the Explorer sidebar).
+#[allow(clippy::too_many_arguments)]
+pub fn run_ide_loop_with_deferred_workspace(
+    terminal: &mut Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    conn: &Connection,
+    project_dir: &PathBuf,
+    db_path: &str,
+    quack_disable_ssl: bool,
+    env_profile: Option<&str>,
+    workspace_report: Option<crate::workspace::WorkspaceApplyReport>,
+    deferred_workspace: Option<crate::workspace::DeferredWorkspacePlan>,
+) -> Result<()> {
     let is_quack = db_path.starts_with("quack:");
     let is_remote_db = is_quack || db_path.starts_with("md:") || db_path.starts_with("motherduck:") || db_path.starts_with("ducklake:");
 
@@ -531,17 +695,157 @@ pub fn run_ide_loop_with_workspace(
         .as_ref()
         .and_then(|r| r.status_summary());
 
-    let mut meta = load_explorer_metadata(conn, project_dir, is_quack);
+    let workspace_catalog_entries: Vec<crate::workspace::WorkspaceAttachment> =
+        deferred_workspace
+            .as_ref()
+            .map(|p| p.config.attachments.clone())
+            .unwrap_or_default();
+    let mut pending_attachments: Vec<PendingWorkspaceNode> = Vec::new();
+    let mut ws_attach_worker: Option<execution::WorkspaceAttachWorker> = None;
+    let mut ws_attach_total: usize = 0;
+    let mut ws_attach_done: usize = 0;
+    let mut ws_attach_connected: usize = 0;
+    let mut ws_attach_in_flight: bool = false;
+    let mut ws_snapshots_in_flight: usize = 0;
+    let mut ws_spinner_frame: usize = 0;
+    let mut column_cache = ExplorerColumnCache::new();
+    let mut ws_secret_warnings: Vec<String> = Vec::new();
+    let preferred_catalog: Option<String> = deferred_workspace
+        .as_ref()
+        .and_then(|p| p.requested_catalog.clone());
+    let mut user_selected_db = false;
+    let mut default_catalog_applied = false;
+    let mut startup_status_override: Option<String> = None;
+    let is_deferred_startup = deferred_workspace.is_some();
+
+    if let Some(plan) = deferred_workspace {
+        let mut startup_queue: Vec<crate::workspace::WorkspaceAttachment> = Vec::new();
+        for entry in &plan.config.attachments {
+            if entry.lazy {
+                pending_attachments.push(PendingWorkspaceNode {
+                    entry: entry.clone(),
+                    state: PendingAttachState::Lazy,
+                });
+            } else {
+                let missing =
+                    crate::workspace::check_missing_env_vars(entry, project_dir, env_profile);
+                if !missing.is_empty() {
+                    failed_attachments.push(crate::workspace::FailedAttachment {
+                        alias: entry.alias.clone(),
+                        attach_type: entry.attach_type.clone(),
+                        kind: crate::workspace::AttachmentIssueKind::MissingEnv(missing),
+                        entry: entry.clone(),
+                    });
+                } else {
+                    // Up to 6 catalogs attach in parallel immediately once extensions pre-load
+                    let state = if startup_queue.len() < 6 {
+                        PendingAttachState::Connecting
+                    } else {
+                        PendingAttachState::Waiting
+                    };
+                    pending_attachments.push(PendingWorkspaceNode {
+                        entry: entry.clone(),
+                        state,
+                    });
+                    startup_queue.push(entry.clone());
+                }
+            }
+        }
+
+        let lazy_count = pending_attachments
+            .iter()
+            .filter(|p| p.state == PendingAttachState::Lazy)
+            .count();
+
+        if !startup_queue.is_empty() || !plan.config.secrets.is_empty() {
+            ws_attach_total = startup_queue.len();
+            if let Ok(worker) = execution::WorkspaceAttachWorker::spawn(
+                conn,
+                project_dir.clone(),
+                env_profile.map(String::from),
+                is_quack,
+            ) {
+                if worker.send(execution::WorkspaceAttachCmd::AttachStartup {
+                    secrets_config: plan.config,
+                    entries: startup_queue,
+                }) {
+                    ws_attach_in_flight = true;
+                    ws_attach_worker = Some(worker);
+                    if ws_attach_total > 1 {
+                        startup_status_override = Some(format!(
+                            "⏳ Connecting {} workspace catalogs in parallel...",
+                            ws_attach_total
+                        ));
+                    } else if ws_attach_total == 1 {
+                        let first_alias = pending_attachments
+                            .iter()
+                            .find(|p| p.state == PendingAttachState::Connecting)
+                            .map(|p| p.entry.alias.as_str())
+                            .unwrap_or("catalog");
+                        startup_status_override =
+                            Some(format!("⏳ Connecting '{}'...", first_alias));
+                    } else {
+                        startup_status_override =
+                            Some("⏳ Loading workspace secrets in background...".to_string());
+                    }
+                }
+            } else {
+                // Fallback if cloning connection ever fails: apply synchronously
+                pending_attachments.retain(|p| p.state == PendingAttachState::Lazy);
+                let _ = crate::workspace::apply_workspace_secrets_from_config(
+                    conn,
+                    &plan.config,
+                    project_dir,
+                    env_profile,
+                );
+                for entry in &startup_queue {
+                    if let Err(kind) = crate::workspace::attach_single_workspace_entry(
+                        conn,
+                        entry,
+                        project_dir,
+                        env_profile,
+                    ) {
+                        failed_attachments.push(crate::workspace::FailedAttachment {
+                            alias: entry.alias.clone(),
+                            attach_type: entry.attach_type.clone(),
+                            kind,
+                            entry: entry.clone(),
+                        });
+                    }
+                }
+            }
+        } else if lazy_count > 0 || !failed_attachments.is_empty() {
+            let mut bits = Vec::new();
+            if lazy_count > 0 {
+                bits.push(format!("{} lazy (Enter to connect)", lazy_count));
+            }
+            if !failed_attachments.is_empty() {
+                bits.push(format!("⚠️ {} skipped", failed_attachments.len()));
+            }
+            startup_status_override = Some(format!("Workspace ready: {}", bits.join(" | ")));
+        }
+    }
+
+    let mut meta = load_explorer_metadata_with_options(
+        conn,
+        project_dir,
+        is_quack,
+        false,
+        !is_deferred_startup,
+    );
     let mut tabs: Vec<EditorTab> = vec![EditorTab::new(meta.active_database.clone())];
     let mut active_tab_index: usize = 0;
     let mut db_picker_modal = DatabasePickerModalState::new();
     let mut exit_confirm_modal = ExitConfirmationModalState::new();
 
     let mut focus = FocusPane::Editor;
-    let mut status_msg = initial_ws_summary
+    let mut status_msg = startup_status_override
+        .or(initial_ws_summary)
         .unwrap_or_else(|| String::from("Ready. Press 'Tab' to switch panes. 'Esc' to exit."));
 
-    let mut expanded_groups: HashSet<String> = if meta.databases.len() > 1 {
+    let multi_db_ui =
+        meta.databases.len() > 1 || !pending_attachments.is_empty() || !failed_attachments.is_empty();
+    let mut expanded_groups: HashSet<String> = if multi_db_ui {
         let mut set = HashSet::new();
         for db in &meta.databases {
             set.insert(format!("db:{}", db.name));
@@ -607,7 +911,10 @@ pub fn run_ide_loop_with_workspace(
         &expanded_tables,
         conn,
         is_quack,
+        &pending_attachments,
         &failed_attachments,
+        ws_spinner_frame,
+        &mut column_cache,
     );
 
     if !explorer_items.is_empty() {
@@ -678,6 +985,259 @@ pub fn run_ide_loop_with_workspace(
             }
         }
 
+        // 1b. Poll background workspace attach events (non-blocking)
+        let mut ws_ui_dirty = false;
+        let mut drained_ws_events: Vec<execution::WorkspaceAttachEvent> = Vec::new();
+        if let Some(worker) = ws_attach_worker.as_ref() {
+            while let Ok(ev) = worker.ev_rx.try_recv() {
+                drained_ws_events.push(ev);
+            }
+        }
+        for ev in drained_ws_events {
+            match ev {
+                execution::WorkspaceAttachEvent::SecretsApplied {
+                    loaded_count,
+                    warnings,
+                    secrets,
+                    cloud_buckets,
+                } => {
+                    ws_secret_warnings = warnings;
+                    meta.secrets = secrets;
+                    meta.cloud_buckets = cloud_buckets;
+                    if ws_attach_total == 0 && active_bg_query.is_none() {
+                        if !ws_secret_warnings.is_empty() {
+                            status_msg = format!(
+                                "Loaded {} secret(s) | ⚠️ {} warning(s)",
+                                loaded_count,
+                                ws_secret_warnings.len()
+                            );
+                        } else if loaded_count > 0 {
+                            status_msg =
+                                format!("✓ Loaded {} workspace secret(s).", loaded_count);
+                        }
+                    }
+                    ws_ui_dirty = true;
+                }
+                execution::WorkspaceAttachEvent::Connecting { alias } => {
+                    for p in &mut pending_attachments {
+                        if p.entry.alias.eq_ignore_ascii_case(&alias) {
+                            p.state = PendingAttachState::Connecting;
+                        }
+                    }
+                    if active_bg_query.is_none() {
+                        if ws_attach_total > 1 {
+                            let active_count = pending_attachments
+                                .iter()
+                                .filter(|p| p.state == PendingAttachState::Connecting)
+                                .count();
+                            status_msg = format!(
+                                "⏳ Connecting {} catalog(s) in parallel ({}/{} done)...",
+                                active_count.max(1),
+                                ws_attach_done,
+                                ws_attach_total
+                            );
+                        } else {
+                            status_msg = format!("⏳ Connecting '{}'...", alias);
+                        }
+                    }
+                    ws_ui_dirty = true;
+                }
+                execution::WorkspaceAttachEvent::Connected {
+                    alias,
+                    is_default,
+                    select_as_active,
+                    db_info,
+                } => {
+                    pending_attachments.retain(|p| !p.entry.alias.eq_ignore_ascii_case(&alias));
+                    failed_attachments.retain(|f| !f.alias.eq_ignore_ascii_case(&alias));
+                    ws_attach_done = ws_attach_done.saturating_add(1);
+                    ws_attach_connected = ws_attach_connected.saturating_add(1);
+                    expanded_groups.insert(format!("db:{}", alias));
+                    expanded_groups.insert(format!("{}:Tables", alias));
+
+                    merge_database_into_metadata(&mut meta, *db_info);
+
+                    let matches_preferred = preferred_catalog
+                        .as_deref()
+                        .map(|p| p.eq_ignore_ascii_case(&alias))
+                        .unwrap_or(false);
+                    let should_activate = select_as_active
+                        || (!user_selected_db
+                            && (matches_preferred
+                                || (preferred_catalog.is_none()
+                                    && (is_default || !default_catalog_applied))));
+
+                    if should_activate {
+                        if active_bg_query.is_none() {
+                            let _ = conn.execute_batch(&format!(
+                                "USE {};",
+                                crate::sql_utils::quote_ident(&alias)
+                            ));
+                        }
+                        if select_as_active {
+                            tabs[active_tab_index].target_database = alias.clone();
+                            user_selected_db = true;
+                        } else {
+                            for t in &mut tabs {
+                                if t.target_database.is_empty() || t.target_database == "memory" {
+                                    t.target_database = alias.clone();
+                                }
+                            }
+                            if tabs[active_tab_index].target_database.is_empty()
+                                || tabs[active_tab_index].target_database == "memory"
+                                || is_default
+                                || matches_preferred
+                            {
+                                tabs[active_tab_index].target_database = alias.clone();
+                            }
+                        }
+                        if is_default || matches_preferred || !default_catalog_applied {
+                            default_catalog_applied = true;
+                        }
+                    }
+
+                    sync_active_database_marker(
+                        &mut meta,
+                        &tabs[active_tab_index].target_database,
+                    );
+                    dictionary = meta.dictionary.clone();
+                    autocomplete_matches.clear();
+
+                    if active_bg_query.is_none() {
+                        if select_as_active {
+                            status_msg = format!("✓ Connected workspace catalog '{}'!", alias);
+                        } else if ws_attach_done < ws_attach_total {
+                            status_msg = format!(
+                                "✓ Connected '{}' ({}/{})...",
+                                alias, ws_attach_done, ws_attach_total
+                            );
+                        }
+                    }
+                    ws_ui_dirty = true;
+                }
+                execution::WorkspaceAttachEvent::ColumnsWarmed { terms } => {
+                    merge_dictionary_terms(&mut meta, terms);
+                    dictionary = meta.dictionary.clone();
+                }
+                execution::WorkspaceAttachEvent::SnapshotsLoaded { alias, snapshots } => {
+                    ws_snapshots_in_flight = ws_snapshots_in_flight.saturating_sub(1);
+                    let count = snapshots.len();
+                    if let Some(db) = meta
+                        .databases
+                        .iter_mut()
+                        .find(|d| d.name.eq_ignore_ascii_case(&alias))
+                    {
+                        db.snapshots = snapshots;
+                        db.snapshots_loaded = true;
+                    }
+                    refresh_active_flat_lists(&mut meta);
+                    if active_bg_query.is_none() {
+                        status_msg = format!(
+                            "Loaded {} DuckLake snapshot(s) for '{}'.",
+                            count, alias
+                        );
+                    }
+                    ws_ui_dirty = true;
+                }
+                execution::WorkspaceAttachEvent::Failed { failed } => {
+                    let detail = failed.detail_message();
+                    let failed_alias = failed.alias.clone();
+                    pending_attachments
+                        .retain(|p| !p.entry.alias.eq_ignore_ascii_case(&failed_alias));
+                    failed_attachments.retain(|f| !f.alias.eq_ignore_ascii_case(&failed_alias));
+                    failed_attachments.push(failed);
+                    ws_attach_done = ws_attach_done.saturating_add(1);
+                    if active_bg_query.is_none() && ws_attach_total <= 1 {
+                        status_msg = format!("⚠️ {}", detail);
+                    }
+                    ws_ui_dirty = true;
+                }
+                execution::WorkspaceAttachEvent::BatchIdle => {
+                    ws_attach_in_flight = false;
+                    // Any leftover Connecting nodes (e.g. cancelled) drop back to Waiting
+                    for p in &mut pending_attachments {
+                        if p.state == PendingAttachState::Connecting {
+                            p.state = PendingAttachState::Waiting;
+                        }
+                    }
+                    if ws_attach_total > 0 && active_bg_query.is_none() {
+                        let lazy_count = pending_attachments
+                            .iter()
+                            .filter(|p| p.state == PendingAttachState::Lazy)
+                            .count();
+                        let mut parts = Vec::new();
+                        if ws_attach_connected > 0 {
+                            parts.push(format!("{} connected", ws_attach_connected));
+                        }
+                        if !failed_attachments.is_empty() {
+                            let locked = failed_attachments
+                                .iter()
+                                .filter(|f| {
+                                    matches!(
+                                        f.kind,
+                                        crate::workspace::AttachmentIssueKind::MissingEnv(_)
+                                    )
+                                })
+                                .count();
+                            let offline = failed_attachments.len() - locked;
+                            let mut fail_bits = Vec::new();
+                            if offline > 0 {
+                                fail_bits.push(format!("{} offline", offline));
+                            }
+                            if locked > 0 {
+                                fail_bits.push(format!("{} missing env", locked));
+                            }
+                            parts.push(format!("⚠️ {}", fail_bits.join(", ")));
+                        }
+                        if lazy_count > 0 {
+                            parts.push(format!("{} lazy (Enter to connect)", lazy_count));
+                        }
+                        if !ws_secret_warnings.is_empty() {
+                            parts.push(format!(
+                                "{} secret warning(s)",
+                                ws_secret_warnings.len()
+                            ));
+                        }
+                        if !parts.is_empty() {
+                            status_msg = format!("✓ Workspace ready: {}", parts.join(" | "));
+                        }
+                    }
+                    ws_attach_total = 0;
+                    ws_attach_done = 0;
+                    ws_attach_connected = 0;
+                    ws_ui_dirty = true;
+                }
+            }
+        }
+
+        if ws_ui_dirty && explorer_mode == ExplorerMode::Database {
+            let prev_key = explorer_state
+                .selected()
+                .and_then(|idx| explorer_items.get(idx))
+                .map(|n| n.name.clone());
+            let prev_idx = explorer_state.selected();
+            explorer_items = build_db_explorer_items(
+                &meta,
+                &expanded_groups,
+                &expanded_tables,
+                conn,
+                is_quack,
+                &pending_attachments,
+                &failed_attachments,
+                ws_spinner_frame,
+                &mut column_cache,
+            );
+            if let Some(ref key) = prev_key {
+                if let Some(found) = explorer_items.iter().position(|n| n.name == *key) {
+                    explorer_state.select(Some(found));
+                } else if let Some(sel) = prev_idx {
+                    explorer_state.select(Some(sel.min(explorer_items.len().saturating_sub(1))));
+                }
+            } else if !explorer_items.is_empty() {
+                explorer_state.select(Some(0));
+            }
+        }
+
         // Apply any deferred catalog refresh once the background worker has finished
         if deferred_explorer_refresh && active_bg_query.is_none() {
             deferred_explorer_refresh = false;
@@ -689,7 +1249,9 @@ pub fn run_ide_loop_with_workspace(
                 explorer_items =
                     rebuild_project_nodes(project_dir, &expanded_project_groups, &git_status);
             } else {
-                meta = load_explorer_metadata(conn, project_dir, is_quack);
+                column_cache.clear();
+                meta = load_explorer_metadata_with_options(conn, project_dir, is_quack, false, true);
+                sync_active_database_marker(&mut meta, &tabs[active_tab_index].target_database);
                 dictionary = meta.dictionary.clone();
                 autocomplete_matches.clear();
                 explorer_items = build_db_explorer_items(
@@ -698,7 +1260,10 @@ pub fn run_ide_loop_with_workspace(
                     &expanded_tables,
                     conn,
                     is_quack,
+                    &pending_attachments,
                     &failed_attachments,
+                    ws_spinner_frame,
+                    &mut column_cache,
                 );
             }
             if let Some(sel) = prev_selected {
@@ -824,13 +1389,27 @@ pub fn run_ide_loop_with_workspace(
 
             let explorer_title = match explorer_mode {
                 ExplorerMode::Database => {
+                    let ws_badge = if ws_attach_in_flight && ws_attach_total > 0 {
+                        format!(
+                            " [⏳ {}/{}]",
+                            (ws_attach_done + 1).min(ws_attach_total),
+                            ws_attach_total
+                        )
+                    } else if ws_attach_in_flight {
+                        " [⏳ Connecting...]".to_string()
+                    } else {
+                        String::new()
+                    };
                     if focus == FocusPane::Explorer {
                         format!(
-                            " [F3: DB* | F4: Project] Database ({}%) [W: Width | +/-: Resize | q: Query] ",
-                            exp_pct
+                            " [F3: DB* | F4: Project] Database ({}%){} [W: Width | +/-: Resize | q: Query] ",
+                            exp_pct, ws_badge
                         )
                     } else {
-                        format!(" [F3: DB* | F4: Project] Database ({}%) ", exp_pct)
+                        format!(
+                            " [F3: DB* | F4: Project] Database ({}%){} ",
+                            exp_pct, ws_badge
+                        )
                     }
                 }
                 ExplorerMode::Project => {
@@ -1267,10 +1846,35 @@ pub fn run_ide_loop_with_workspace(
         let mut trigger_explorer_refresh = false;
         let mut trigger_pagination: Option<i32> = None;
 
-        let ev = if active_bg_query.is_some() {
+        let has_connecting_workspace = pending_attachments
+            .iter()
+            .any(|p| p.state == PendingAttachState::Connecting);
+        let ev = if active_bg_query.is_some()
+            || ws_attach_in_flight
+            || has_connecting_workspace
+            || ws_snapshots_in_flight > 0
+        {
             if event::poll(Duration::from_millis(80))? {
                 event::read()?
             } else {
+                if has_connecting_workspace && explorer_mode == ExplorerMode::Database {
+                    ws_spinner_frame = ws_spinner_frame.wrapping_add(1);
+                    for node in &mut explorer_items {
+                        if let NodeType::PendingAttachment {
+                            alias,
+                            state: PendingAttachState::Connecting,
+                            ..
+                        } = &node.node_type
+                        {
+                            if let Some(p) = pending_attachments
+                                .iter()
+                                .find(|p| p.entry.alias.eq_ignore_ascii_case(alias))
+                            {
+                                node.display = p.explorer_display(ws_spinner_frame);
+                            }
+                        }
+                    }
+                }
                 continue;
             }
         } else {
@@ -1385,7 +1989,10 @@ pub fn run_ide_loop_with_workspace(
                                 &expanded_tables,
                                 conn,
                                 is_quack,
+                                &pending_attachments,
                                 &failed_attachments,
+                                ws_spinner_frame,
+                                &mut column_cache,
                             );
                             explorer_state.select(Some(0));
                             status_msg = "Switched to Database Catalog view".to_string();
@@ -1752,6 +2359,7 @@ pub fn run_ide_loop_with_workspace(
                 } else if db_picker_modal.is_open {
                     if let Some(db_name) = db_picker_modal.handle_key(key, &mut meta, conn) {
                         tabs[active_tab_index].target_database = db_name.clone();
+                        user_selected_db = true;
                         status_msg =
                             format!("Target database switched to '{}' for active tab.", db_name);
                     }
@@ -2051,7 +2659,10 @@ pub fn run_ide_loop_with_workspace(
                             &expanded_tables,
                             conn,
                             is_quack,
+                            &pending_attachments,
                             &failed_attachments,
+                            ws_spinner_frame,
+                            &mut column_cache,
                         );
                         explorer_state.select(Some(0));
                         status_msg = "Switched to Database Catalog view".to_string();
@@ -2359,7 +2970,10 @@ pub fn run_ide_loop_with_workspace(
                                     &expanded_tables,
                                     conn,
                                     is_quack,
+                                    &pending_attachments,
                                     &failed_attachments,
+                                    ws_spinner_frame,
+                                    &mut column_cache,
                                 );
                                 explorer_state.select(Some(0));
                                 status_msg = "Switched to Database Catalog view".to_string();
@@ -2449,28 +3063,50 @@ pub fn run_ide_loop_with_workspace(
                                 } else if active_bg_query.is_some() {
                                     status_msg = "Query running — press Esc to cancel before refreshing database catalog.".to_string();
                                 } else {
-                                    let selected_failed_alias = explorer_state
+                                    let selected_ws_retry = explorer_state
                                         .selected()
                                         .and_then(|idx| explorer_items.get(idx))
                                         .and_then(|node| match &node.node_type {
                                             NodeType::FailedAttachment { alias, .. } => {
-                                                Some(alias.clone())
+                                                failed_attachments
+                                                    .iter()
+                                                    .find(|f| f.alias.eq_ignore_ascii_case(alias))
+                                                    .map(|f| (f.entry.clone(), true))
                                             }
+                                            NodeType::PendingAttachment {
+                                                alias,
+                                                state: PendingAttachState::Lazy,
+                                                ..
+                                            } => pending_attachments
+                                                .iter()
+                                                .find(|p| p.entry.alias.eq_ignore_ascii_case(alias))
+                                                .map(|p| (p.entry.clone(), false)),
                                             _ => None,
                                         });
-                                    if let Some(alias) = selected_failed_alias {
-                                        let (ok, msg) = retry_failed_workspace_attachment(
-                                            &alias,
+                                    if let Some((entry, reload_env)) = selected_ws_retry {
+                                        status_msg = enqueue_single_workspace_attach(
+                                            entry,
+                                            reload_env,
+                                            &mut ws_attach_worker,
+                                            &mut ws_attach_in_flight,
+                                            &mut pending_attachments,
                                             &mut failed_attachments,
                                             conn,
                                             project_dir,
                                             env_profile,
+                                            is_quack,
                                         );
-                                        if ok {
-                                            tabs[active_tab_index].target_database = alias;
-                                        }
-                                        status_msg = msg;
-                                        trigger_explorer_refresh = true;
+                                        explorer_items = build_db_explorer_items(
+                                            &meta,
+                                            &expanded_groups,
+                                            &expanded_tables,
+                                            conn,
+                                            is_quack,
+                                            &pending_attachments,
+                                            &failed_attachments,
+                                            ws_spinner_frame,
+                                            &mut column_cache,
+                                        );
                                     } else {
                                         refresh_attached_catalog(conn, db_path, quack_disable_ssl);
                                         trigger_explorer_refresh = true;
@@ -2684,24 +3320,33 @@ pub fn run_ide_loop_with_workspace(
                                                     schema.as_deref().unwrap_or("main");
                                                 if *is_temporary {
                                                     status_msg = "⚠️ Time-Travel ('t') is not available for temporary tables.".to_string();
-                                                } else if let Some(db_info) = meta
-                                                    .databases
-                                                    .iter()
-                                                    .find(|d| d.name.eq_ignore_ascii_case(db_name))
-                                                {
-                                                    if db_info.db_type.eq_ignore_ascii_case("ducklake")
-                                                        || !db_info.snapshots.is_empty()
+                                                } else {
+                                                    let db_name_owned = db_name.to_string();
+                                                    ensure_ducklake_snapshots_loaded(
+                                                        &mut meta,
+                                                        &db_name_owned,
+                                                        conn,
+                                                        is_quack,
+                                                    );
+                                                    if let Some(db_info) = meta
+                                                        .databases
+                                                        .iter()
+                                                        .find(|d| d.name.eq_ignore_ascii_case(&db_name_owned))
                                                     {
-                                                        time_travel_modal.open_for_ducklake(
-                                                            db_info,
-                                                            Some((schema_name, item_name)),
-                                                            None,
-                                                        );
-                                                    } else {
-                                                        status_msg = format!(
-                                                            "⚠️ Time-Travel ('t') requires a DuckLake catalog ('{}' is '{}').",
-                                                            db_info.name, db_info.db_type
-                                                        );
+                                                        if db_info.db_type.eq_ignore_ascii_case("ducklake")
+                                                            || !db_info.snapshots.is_empty()
+                                                        {
+                                                            time_travel_modal.open_for_ducklake(
+                                                                db_info,
+                                                                Some((schema_name, item_name)),
+                                                                None,
+                                                            );
+                                                        } else {
+                                                            status_msg = format!(
+                                                                "⚠️ Time-Travel ('t') requires a DuckLake catalog ('{}' is '{}').",
+                                                                db_info.name, db_info.db_type
+                                                            );
+                                                        }
                                                     }
                                                 }
                                             }
@@ -2710,10 +3355,17 @@ pub fn run_ide_loop_with_workspace(
                                                 snapshot_id,
                                                 ..
                                             } => {
+                                                let db_owned = database.clone();
+                                                ensure_ducklake_snapshots_loaded(
+                                                    &mut meta,
+                                                    &db_owned,
+                                                    conn,
+                                                    is_quack,
+                                                );
                                                 if let Some(db_info) = meta
                                                     .databases
                                                     .iter()
-                                                    .find(|d| d.name.eq_ignore_ascii_case(database))
+                                                    .find(|d| d.name.eq_ignore_ascii_case(&db_owned))
                                                 {
                                                     time_travel_modal.open_for_ducklake(
                                                         db_info,
@@ -2728,11 +3380,18 @@ pub fn run_ide_loop_with_workspace(
                                             {
                                                 let db_name = item_name
                                                     .strip_suffix(":Snapshots")
-                                                    .unwrap_or(&meta.active_database);
+                                                    .unwrap_or(&meta.active_database)
+                                                    .to_string();
+                                                ensure_ducklake_snapshots_loaded(
+                                                    &mut meta,
+                                                    &db_name,
+                                                    conn,
+                                                    is_quack,
+                                                );
                                                 if let Some(db_info) = meta
                                                     .databases
                                                     .iter()
-                                                    .find(|d| d.name.eq_ignore_ascii_case(db_name))
+                                                    .find(|d| d.name.eq_ignore_ascii_case(&db_name))
                                                 {
                                                     time_travel_modal
                                                         .open_for_ducklake(db_info, None, None);
@@ -2767,10 +3426,31 @@ pub fn run_ide_loop_with_workspace(
                                                         [],
                                                     ) {
                                                         Ok(_) => {
-                                                            status_msg = format!(
-                                                                "Detached database '{}' successfully.",
-                                                                db_name
-                                                            );
+                                                            if let Some(ws_entry) = workspace_catalog_entries
+                                                                .iter()
+                                                                .find(|e| e.alias.eq_ignore_ascii_case(db_name))
+                                                                .cloned()
+                                                            {
+                                                                pending_attachments.retain(|p| {
+                                                                    !p.entry.alias.eq_ignore_ascii_case(db_name)
+                                                                });
+                                                                failed_attachments.retain(|f| {
+                                                                    !f.alias.eq_ignore_ascii_case(db_name)
+                                                                });
+                                                                pending_attachments.push(PendingWorkspaceNode {
+                                                                    entry: ws_entry,
+                                                                    state: PendingAttachState::Lazy,
+                                                                });
+                                                                status_msg = format!(
+                                                                    "Detached '{}' — press Enter in Explorer anytime to reconnect.",
+                                                                    db_name
+                                                                );
+                                                            } else {
+                                                                status_msg = format!(
+                                                                    "Detached database '{}' successfully.",
+                                                                    db_name
+                                                                );
+                                                            }
                                                             trigger_explorer_refresh = true;
                                                         }
                                                         Err(e) => {
@@ -3312,6 +3992,7 @@ pub fn run_ide_loop_with_workspace(
                     explorer_items =
                         rebuild_project_nodes(project_dir, &expanded_project_groups, &git_status);
                 } else {
+                    column_cache.clear();
                     let (loaded_meta, built_items) = run_with_loading_overlay(
                         terminal,
                         last_rendered_buf.clone(),
@@ -3320,7 +4001,13 @@ pub fn run_ide_loop_with_workspace(
                         "Refreshing catalog",
                         None,
                         || {
-                            let m = load_explorer_metadata(conn, project_dir, is_quack);
+                            let m = load_explorer_metadata_with_options(
+                                conn,
+                                project_dir,
+                                is_quack,
+                                false,
+                                true,
+                            );
                             if !m.queries.is_empty() {
                                 expanded_groups.insert("Queries".to_string());
                             }
@@ -3340,7 +4027,10 @@ pub fn run_ide_loop_with_workspace(
                                 &expanded_tables,
                                 conn,
                                 is_quack,
+                                &pending_attachments,
                                 &failed_attachments,
+                                ws_spinner_frame,
+                                &mut column_cache,
                             );
                             (m, items)
                         },
@@ -3377,6 +4067,7 @@ pub fn run_ide_loop_with_workspace(
                                     item_name.clone()
                                 };
                             tabs[active_tab_index].target_database = clean_db_name.clone();
+                            user_selected_db = true;
                             let _ = conn.execute(
                                 &format!("USE \"{}\";", clean_db_name.replace('"', "\"\"")),
                                 [],
@@ -3401,7 +4092,10 @@ pub fn run_ide_loop_with_workspace(
                                 &expanded_tables,
                                 conn,
                                 is_quack,
+                                &pending_attachments,
                                 &failed_attachments,
+                                ws_spinner_frame,
+                                &mut column_cache,
                             );
                             explorer_state
                                 .select(Some(selected.min(explorer_items.len().saturating_sub(1))));
@@ -3433,11 +4127,58 @@ pub fn run_ide_loop_with_workspace(
                                 status_msg =
                                     "Bucket or directory is empty (0 matching objects found)."
                                         .to_string();
+                            } else if item_name.ends_with(":loading") {
+                                status_msg = "⏳ Loading DuckLake snapshots in background...".to_string();
                             } else {
-                                if expanded_groups.contains(&item_name) {
-                                    expanded_groups.remove(&item_name);
+                                let expanding = !expanded_groups.contains(&item_name);
+                                if expanding {
+                                    expanded_groups.insert(item_name.clone());
+                                    // On-demand lazy snapshot load when expanding a DuckLake Snapshots folder
+                                    if item_name == "Snapshots" || item_name.ends_with(":Snapshots") {
+                                        let snap_db = item_name
+                                            .strip_suffix(":Snapshots")
+                                            .unwrap_or(&meta.active_database)
+                                            .to_string();
+                                        let needs_load = meta
+                                            .databases
+                                            .iter()
+                                            .find(|d| d.name.eq_ignore_ascii_case(&snap_db))
+                                            .map(|d| !d.snapshots_loaded)
+                                            .unwrap_or(false);
+                                        if needs_load {
+                                            if ws_attach_worker.is_none() {
+                                                if let Ok(w) = execution::WorkspaceAttachWorker::spawn(
+                                                    conn,
+                                                    project_dir.clone(),
+                                                    env_profile.map(String::from),
+                                                    is_quack,
+                                                ) {
+                                                    ws_attach_worker = Some(w);
+                                                }
+                                            }
+                                            if let Some(worker) = ws_attach_worker.as_ref() {
+                                                if worker.send(execution::WorkspaceAttachCmd::LoadSnapshots {
+                                                    alias: snap_db.clone(),
+                                                }) {
+                                                    ws_snapshots_in_flight =
+                                                        ws_snapshots_in_flight.saturating_add(1);
+                                                    status_msg = format!(
+                                                        "⏳ Loading DuckLake snapshots for '{}'...",
+                                                        snap_db
+                                                    );
+                                                }
+                                            } else {
+                                                ensure_ducklake_snapshots_loaded(
+                                                    &mut meta,
+                                                    &snap_db,
+                                                    conn,
+                                                    is_quack,
+                                                );
+                                            }
+                                        }
+                                    }
                                 } else {
-                                    expanded_groups.insert(item_name);
+                                    expanded_groups.remove(&item_name);
                                 }
                                 explorer_items = build_db_explorer_items(
                                     &meta,
@@ -3445,7 +4186,10 @@ pub fn run_ide_loop_with_workspace(
                                     &expanded_tables,
                                     conn,
                                     is_quack,
+                                    &pending_attachments,
                                     &failed_attachments,
+                                    ws_spinner_frame,
+                                    &mut column_cache,
                                 );
                                 explorer_state.select(Some(
                                     selected.min(explorer_items.len().saturating_sub(1)),
@@ -3482,7 +4226,10 @@ pub fn run_ide_loop_with_workspace(
                                 &expanded_tables,
                                 conn,
                                 is_quack,
+                                &pending_attachments,
                                 &failed_attachments,
+                                ws_spinner_frame,
+                                &mut column_cache,
                             );
                             explorer_state
                                 .select(Some(selected.min(explorer_items.len().saturating_sub(1))));
@@ -3543,33 +4290,87 @@ pub fn run_ide_loop_with_workspace(
                                 .filter(|c| !c.is_empty() && *c != "memory");
                             quack_auth_modal.open_with_env(conn, project_dir, tab_cat, env_profile);
                         }
-                        NodeType::FailedAttachment { alias, .. } => {
-                            let (ok, msg) = retry_failed_workspace_attachment(
-                                &alias,
-                                &mut failed_attachments,
-                                conn,
-                                project_dir,
-                                env_profile,
-                            );
-                            if ok {
-                                tabs[active_tab_index].target_database = alias.clone();
-                                meta = load_explorer_metadata(conn, project_dir, is_quack);
-                                dictionary = meta.dictionary.clone();
-                                expanded_groups.insert(format!("db:{}", alias));
-                                expanded_groups.insert(format!("{}:Tables", alias));
+                        NodeType::PendingAttachment { alias, state, .. } => match state {
+                            PendingAttachState::Lazy => {
+                                if let Some(entry) = pending_attachments
+                                    .iter()
+                                    .find(|p| p.entry.alias.eq_ignore_ascii_case(&alias))
+                                    .map(|p| p.entry.clone())
+                                {
+                                    status_msg = enqueue_single_workspace_attach(
+                                        entry,
+                                        false,
+                                        &mut ws_attach_worker,
+                                        &mut ws_attach_in_flight,
+                                        &mut pending_attachments,
+                                        &mut failed_attachments,
+                                        conn,
+                                        project_dir,
+                                        env_profile,
+                                        is_quack,
+                                    );
+                                    explorer_items = build_db_explorer_items(
+                                        &meta,
+                                        &expanded_groups,
+                                        &expanded_tables,
+                                        conn,
+                                        is_quack,
+                                        &pending_attachments,
+                                        &failed_attachments,
+                                        ws_spinner_frame,
+                                        &mut column_cache,
+                                    );
+                                    explorer_state.select(Some(
+                                        selected.min(explorer_items.len().saturating_sub(1)),
+                                    ));
+                                }
                             }
-                            explorer_items = build_db_explorer_items(
-                                &meta,
-                                &expanded_groups,
-                                &expanded_tables,
-                                conn,
-                                is_quack,
-                                &failed_attachments,
-                            );
-                            explorer_state.select(Some(
-                                selected.min(explorer_items.len().saturating_sub(1)),
-                            ));
-                            status_msg = msg;
+                            PendingAttachState::Connecting => {
+                                status_msg = format!(
+                                    "⏳ '{}' is currently connecting in the background...",
+                                    alias
+                                );
+                            }
+                            PendingAttachState::Waiting => {
+                                status_msg = format!(
+                                    "⏳ '{}' is queued and will connect shortly...",
+                                    alias
+                                );
+                            }
+                        },
+                        NodeType::FailedAttachment { alias, .. } => {
+                            if let Some(entry) = failed_attachments
+                                .iter()
+                                .find(|f| f.alias.eq_ignore_ascii_case(&alias))
+                                .map(|f| f.entry.clone())
+                            {
+                                status_msg = enqueue_single_workspace_attach(
+                                    entry,
+                                    true,
+                                    &mut ws_attach_worker,
+                                    &mut ws_attach_in_flight,
+                                    &mut pending_attachments,
+                                    &mut failed_attachments,
+                                    conn,
+                                    project_dir,
+                                    env_profile,
+                                    is_quack,
+                                );
+                                explorer_items = build_db_explorer_items(
+                                    &meta,
+                                    &expanded_groups,
+                                    &expanded_tables,
+                                    conn,
+                                    is_quack,
+                                    &pending_attachments,
+                                    &failed_attachments,
+                                    ws_spinner_frame,
+                                    &mut column_cache,
+                                );
+                                explorer_state.select(Some(
+                                    selected.min(explorer_items.len().saturating_sub(1)),
+                                ));
+                            }
                         }
                         NodeType::CloudSecret { name, .. } => {
                             let query = format!(
@@ -3593,7 +4394,10 @@ pub fn run_ide_loop_with_workspace(
                                 &expanded_tables,
                                 conn,
                                 is_quack,
+                                &pending_attachments,
                                 &failed_attachments,
+                                ws_spinner_frame,
+                                &mut column_cache,
                             );
                             explorer_state
                                 .select(Some(selected.min(explorer_items.len().saturating_sub(1))));
@@ -3612,7 +4416,10 @@ pub fn run_ide_loop_with_workspace(
                                     &expanded_tables,
                                     conn,
                                     is_quack,
+                                    &pending_attachments,
                                     &failed_attachments,
+                                    ws_spinner_frame,
+                                    &mut column_cache,
                                 );
                                 explorer_state.select(Some(
                                     selected.min(explorer_items.len().saturating_sub(1)),
@@ -3629,6 +4436,10 @@ pub fn run_ide_loop_with_workspace(
                 }
             }
         }
+    }
+
+    if let Some(worker) = ws_attach_worker.take() {
+        worker.shutdown();
     }
 
     Ok(())

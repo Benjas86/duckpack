@@ -984,6 +984,49 @@ pub fn plan_attach(spec: &AttachSpec) -> Result<AttachPlan> {
     })
 }
 
+/// Pre-loads the deduplicated set of extensions and optional env S3 fallback secret once
+/// sequentially on `conn` before fanning out concurrent `execute_attach_plan_preloaded` calls.
+/// Eliminates extension-loading and shared-secret races across parallel cloned connections.
+pub fn preload_attach_extensions_and_secrets(
+    conn: &Connection,
+    plans: &[&AttachPlan],
+    project_dir: Option<&Path>,
+) {
+    let mut seen_exts: Vec<String> = Vec::new();
+    let mut any_needs_s3 = false;
+    for plan in plans {
+        for ext in &plan.extensions {
+            if !seen_exts.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
+                seen_exts.push(ext.clone());
+            }
+        }
+        if plan.needs_s3_env_fallback {
+            any_needs_s3 = true;
+        }
+    }
+    for ext in &seen_exts {
+        if ext == "quack" {
+            let _ = load_quack_extension(conn);
+        } else {
+            let _ = ensure_extension_loaded(conn, ext);
+        }
+    }
+    if any_needs_s3 {
+        crate::engine::ensure_s3_secret_from_env(conn, project_dir);
+    }
+}
+
+/// Executes only the `DETACH IF EXISTS` + `ATTACH` statements of a compiled `AttachPlan`,
+/// assuming extensions and shared secrets were already pre-loaded via `preload_attach_extensions_and_secrets`.
+pub fn execute_attach_plan_preloaded(conn: &Connection, plan: &AttachPlan) -> Result<()> {
+    if plan.detach_first {
+        let _ = conn.execute(&format!("DETACH IF EXISTS {};", quote_ident(&plan.alias)), []);
+    }
+    conn.execute(&plan.attach_sql, [])
+        .map_err(|e| anyhow::anyhow!("{}", redact_connection_credentials(&e.to_string())))?;
+    Ok(())
+}
+
 /// Executes a compiled `AttachPlan` against `conn`: loads extensions, optionally auto-registers
 /// S3 env secret for DuckLake cloud storage, detaches stale alias if requested, and runs `ATTACH`.
 pub fn execute_attach_plan(
@@ -1005,12 +1048,7 @@ pub fn execute_attach_plan(
     if plan.needs_s3_env_fallback {
         crate::engine::ensure_s3_secret_from_env(conn, project_dir);
     }
-    if plan.detach_first {
-        let _ = conn.execute(&format!("DETACH IF EXISTS {};", quote_ident(&plan.alias)), []);
-    }
-    conn.execute(&plan.attach_sql, [])
-        .map_err(|e| anyhow::anyhow!("{}", redact_connection_credentials(&e.to_string())))?;
-    Ok(())
+    execute_attach_plan_preloaded(conn, plan)
 }
 
 /// Pure compiler: turns a `SecretSpec` into a `SecretPlan` (required extensions + SQL).

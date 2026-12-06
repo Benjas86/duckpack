@@ -1065,6 +1065,513 @@ fn collect_rows_into_tab(rows: &mut duckdb::Rows<'_>, active_tab: &mut EditorTab
     }
 }
 
+/// Maximum number of workspace catalogs attached concurrently during startup fan-out.
+const MAX_PARALLEL_WORKSPACE_ATTACHES: usize = 6;
+
+/// Command sent from the IDE event loop to the background workspace attach worker thread.
+pub(crate) enum WorkspaceAttachCmd {
+    /// Initial workspace startup: registers `[[secrets]]` once, pre-loads unique extensions once,
+    /// and fans out parallel `ATTACH` + incremental per-catalog metadata discovery.
+    AttachStartup {
+        secrets_config: crate::workspace::WorkspaceConfig,
+        entries: Vec<crate::workspace::WorkspaceAttachment>,
+    },
+    /// On-demand connect (for a `lazy = true` catalog) or retry (for an offline/missing-env catalog).
+    AttachSingle {
+        entry: crate::workspace::WorkspaceAttachment,
+        reload_env_and_secrets: bool,
+        select_as_active: bool,
+    },
+    /// On-demand background loader for a DuckLake catalog's `📸 Snapshots` folder.
+    LoadSnapshots {
+        alias: String,
+    },
+}
+
+/// Live progress event streamed back to the IDE event loop from the workspace attach worker.
+pub(crate) enum WorkspaceAttachEvent {
+    SecretsApplied {
+        loaded_count: usize,
+        warnings: Vec<String>,
+        secrets: Vec<(String, String)>,
+        cloud_buckets: Vec<String>,
+    },
+    Connecting {
+        alias: String,
+    },
+    Connected {
+        alias: String,
+        is_default: bool,
+        select_as_active: bool,
+        db_info: Box<crate::catalog::DatabaseInfo>,
+    },
+    ColumnsWarmed {
+        terms: Vec<String>,
+    },
+    SnapshotsLoaded {
+        alias: String,
+        snapshots: Vec<crate::catalog::SnapshotEntry>,
+    },
+    Failed {
+        failed: crate::workspace::FailedAttachment,
+    },
+    BatchIdle,
+}
+
+/// Dedicated background worker running on cloned DuckDB connections so `duckpack explore`
+/// renders its first frame immediately, pre-loads extensions/secrets once, and fans out
+/// parallel per-catalog `ATTACH` + incremental O(1) metadata discovery + deferred column
+/// warming without blocking the UI.
+pub(crate) struct WorkspaceAttachWorker {
+    cmd_tx: Option<std::sync::mpsc::Sender<WorkspaceAttachCmd>>,
+    pub(crate) ev_rx: std::sync::mpsc::Receiver<WorkspaceAttachEvent>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    interrupt_handles: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<duckdb::InterruptHandle>>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WorkspaceAttachWorker {
+    pub(crate) fn spawn(
+        conn: &Connection,
+        project_dir: std::path::PathBuf,
+        env_profile: Option<String>,
+        is_quack: bool,
+    ) -> anyhow::Result<Self> {
+        let bg_conn = conn
+            .try_clone()
+            .map_err(|e| anyhow::anyhow!("Failed to clone DuckDB connection for workspace worker: {}", e))?;
+        let base_interrupt = bg_conn.interrupt_handle();
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<WorkspaceAttachCmd>();
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel::<WorkspaceAttachEvent>();
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let interrupt_handles = std::sync::Arc::new(std::sync::Mutex::new(vec![base_interrupt]));
+
+        let cancelled_bg = std::sync::Arc::clone(&cancelled);
+        let finished_bg = std::sync::Arc::clone(&finished);
+        let interrupts_bg = std::sync::Arc::clone(&interrupt_handles);
+
+        let handle = std::thread::Builder::new()
+            .name("duckpack-ws-attach".to_string())
+            .spawn(move || {
+                while let Ok(cmd) = cmd_rx.recv() {
+                    if cancelled_bg.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    match cmd {
+                        WorkspaceAttachCmd::AttachStartup {
+                            secrets_config,
+                            entries,
+                        } => {
+                            if !secrets_config.secrets.is_empty() {
+                                let (loaded, warnings) =
+                                    crate::workspace::apply_workspace_secrets_from_config(
+                                        &bg_conn,
+                                        &secrets_config,
+                                        &project_dir,
+                                        env_profile.as_deref(),
+                                    );
+                                let (secrets, cloud_buckets) =
+                                    crate::catalog::load_secrets_and_buckets(&bg_conn);
+                                if ev_tx
+                                    .send(WorkspaceAttachEvent::SecretsApplied {
+                                        loaded_count: loaded.len(),
+                                        warnings,
+                                        secrets,
+                                        cloud_buckets,
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+
+                            // 1. Pre-compile attach plans upfront (0ms) so missing-env or invalid entries fail immediately
+                            let mut compiled: Vec<(
+                                crate::workspace::WorkspaceAttachment,
+                                crate::connectors::AttachPlan,
+                            )> = Vec::new();
+                            for entry in entries {
+                                match crate::workspace::build_workspace_attach_plan(
+                                    &entry,
+                                    &project_dir,
+                                    env_profile.as_deref(),
+                                ) {
+                                    Ok(plan) => compiled.push((entry, plan)),
+                                    Err(kind) => {
+                                        let failed = crate::workspace::FailedAttachment {
+                                            alias: entry.alias.clone(),
+                                            attach_type: entry.attach_type.clone(),
+                                            kind,
+                                            entry,
+                                        };
+                                        if ev_tx.send(WorkspaceAttachEvent::Failed { failed }).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 2. Pre-load deduplicated extensions & optional env S3 secret ONCE sequentially
+                            if !compiled.is_empty() && !cancelled_bg.load(std::sync::atomic::Ordering::Acquire) {
+                                let plan_refs: Vec<&crate::connectors::AttachPlan> =
+                                    compiled.iter().map(|(_, p)| p).collect();
+                                crate::connectors::preload_attach_extensions_and_secrets(
+                                    &bg_conn,
+                                    &plan_refs,
+                                    Some(&project_dir),
+                                );
+
+                                // 3. Fan out parallel ATTACHes (bounded) using cloned connections
+                                let slot_count = compiled.len().min(MAX_PARALLEL_WORKSPACE_ATTACHES);
+                                let queue = std::sync::Mutex::new(std::collections::VecDeque::from(compiled));
+                                let mut slot_conns: Vec<Connection> = Vec::with_capacity(slot_count);
+                                for _ in 0..slot_count {
+                                    if let Ok(c) = bg_conn.try_clone() {
+                                        if let Ok(mut guard) = interrupts_bg.lock() {
+                                            guard.push(c.interrupt_handle());
+                                        }
+                                        slot_conns.push(c);
+                                    }
+                                }
+
+                                if slot_conns.len() > 1 {
+                                    std::thread::scope(|s| {
+                                        for slot_conn in slot_conns {
+                                            let queue_ref = &queue;
+                                            let ev_tx_slot = ev_tx.clone();
+                                            let cancelled_slot = std::sync::Arc::clone(&cancelled_bg);
+                                            s.spawn(move || {
+                                                loop {
+                                                    if cancelled_slot.load(std::sync::atomic::Ordering::Acquire) {
+                                                        break;
+                                                    }
+                                                    let next_item = queue_ref
+                                                        .lock()
+                                                        .ok()
+                                                        .and_then(|mut q| q.pop_front());
+                                                    let Some((entry, plan)) = next_item else {
+                                                        break;
+                                                    };
+                                                    let alias = entry.alias.clone();
+                                                    if ev_tx_slot
+                                                        .send(WorkspaceAttachEvent::Connecting {
+                                                            alias: alias.clone(),
+                                                        })
+                                                        .is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                    match crate::connectors::execute_attach_plan_preloaded(
+                                                        &slot_conn,
+                                                        &plan,
+                                                    ) {
+                                                        Ok(()) => {
+                                                            if cancelled_slot.load(std::sync::atomic::Ordering::Acquire) {
+                                                                break;
+                                                            }
+                                                            let db_info = crate::catalog::load_single_database_metadata(
+                                                                &slot_conn,
+                                                                &alias,
+                                                                is_quack,
+                                                                false,
+                                                            )
+                                                            .unwrap_or_else(|| crate::catalog::DatabaseInfo {
+                                                                name: alias.clone(),
+                                                                db_type: entry.attach_type.clone(),
+                                                                path: None,
+                                                                is_active: false,
+                                                                readonly: entry.read_only,
+                                                                tables: Vec::new(),
+                                                                views: Vec::new(),
+                                                                triggers: Vec::new(),
+                                                                snapshots: Vec::new(),
+                                                                snapshots_loaded: !entry.attach_type.eq_ignore_ascii_case("ducklake"),
+                                                            });
+                                                            let db_type_for_cols = db_info.db_type.clone();
+                                                            let db_name_for_cols = db_info.name.clone();
+                                                            if ev_tx_slot
+                                                                .send(WorkspaceAttachEvent::Connected {
+                                                                    alias,
+                                                                    is_default: entry.default,
+                                                                    select_as_active: false,
+                                                                    db_info: Box::new(db_info),
+                                                                })
+                                                                .is_err()
+                                                            {
+                                                                break;
+                                                            }
+                                                            if !cancelled_slot.load(std::sync::atomic::Ordering::Acquire) {
+                                                                let terms = crate::catalog::load_database_column_dictionary(
+                                                                    &slot_conn,
+                                                                    &db_name_for_cols,
+                                                                    &db_type_for_cols,
+                                                                );
+                                                                if !terms.is_empty() {
+                                                                    let _ = ev_tx_slot.send(WorkspaceAttachEvent::ColumnsWarmed { terms });
+                                                                }
+                                                            }
+                                                        }
+                                                        Err(e) => {
+                                                            let failed = crate::workspace::FailedAttachment {
+                                                                alias,
+                                                                attach_type: entry.attach_type.clone(),
+                                                                kind: crate::workspace::AttachmentIssueKind::ConnectionFailed(
+                                                                    e.to_string(),
+                                                                ),
+                                                                entry,
+                                                            };
+                                                            if ev_tx_slot
+                                                                .send(WorkspaceAttachEvent::Failed { failed })
+                                                                .is_err()
+                                                            {
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    });
+                                } else {
+                                    // Single-entry or fallback sequential execution on bg_conn
+                                    let remaining: Vec<_> = queue
+                                        .into_inner()
+                                        .map(|q| q.into_iter().collect())
+                                        .unwrap_or_default();
+                                    for (entry, plan) in remaining {
+                                        if cancelled_bg.load(std::sync::atomic::Ordering::Acquire) {
+                                            break;
+                                        }
+                                        let alias = entry.alias.clone();
+                                        if ev_tx
+                                            .send(WorkspaceAttachEvent::Connecting {
+                                                alias: alias.clone(),
+                                            })
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        match crate::connectors::execute_attach_plan_preloaded(&bg_conn, &plan) {
+                                            Ok(()) => {
+                                                let db_info = crate::catalog::load_single_database_metadata(
+                                                    &bg_conn,
+                                                    &alias,
+                                                    is_quack,
+                                                    false,
+                                                )
+                                                .unwrap_or_else(|| crate::catalog::DatabaseInfo {
+                                                    name: alias.clone(),
+                                                    db_type: entry.attach_type.clone(),
+                                                    path: None,
+                                                    is_active: false,
+                                                    readonly: entry.read_only,
+                                                    tables: Vec::new(),
+                                                    views: Vec::new(),
+                                                    triggers: Vec::new(),
+                                                    snapshots: Vec::new(),
+                                                    snapshots_loaded: !entry.attach_type.eq_ignore_ascii_case("ducklake"),
+                                                });
+                                                let db_type_for_cols = db_info.db_type.clone();
+                                                let db_name_for_cols = db_info.name.clone();
+                                                if ev_tx
+                                                    .send(WorkspaceAttachEvent::Connected {
+                                                        alias,
+                                                        is_default: entry.default,
+                                                        select_as_active: false,
+                                                        db_info: Box::new(db_info),
+                                                    })
+                                                    .is_err()
+                                                {
+                                                    break;
+                                                }
+                                                if !cancelled_bg.load(std::sync::atomic::Ordering::Acquire) {
+                                                    let terms = crate::catalog::load_database_column_dictionary(
+                                                        &bg_conn,
+                                                        &db_name_for_cols,
+                                                        &db_type_for_cols,
+                                                    );
+                                                    if !terms.is_empty() {
+                                                        let _ = ev_tx.send(WorkspaceAttachEvent::ColumnsWarmed { terms });
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                let failed = crate::workspace::FailedAttachment {
+                                                    alias,
+                                                    attach_type: entry.attach_type.clone(),
+                                                    kind: crate::workspace::AttachmentIssueKind::ConnectionFailed(
+                                                        e.to_string(),
+                                                    ),
+                                                    entry,
+                                                };
+                                                if ev_tx.send(WorkspaceAttachEvent::Failed { failed }).is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Prune finished slot interrupt handles (keep base_interrupt at index 0)
+                                if let Ok(mut guard) = interrupts_bg.lock() {
+                                    guard.truncate(1);
+                                }
+                            }
+                            let _ = ev_tx.send(WorkspaceAttachEvent::BatchIdle);
+                        }
+                        WorkspaceAttachCmd::AttachSingle {
+                            entry,
+                            reload_env_and_secrets,
+                            select_as_active,
+                        } => {
+                            let alias = entry.alias.clone();
+                            if ev_tx
+                                .send(WorkspaceAttachEvent::Connecting {
+                                    alias: alias.clone(),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            if reload_env_and_secrets {
+                                crate::engine::load_env_files(&project_dir, env_profile.as_deref());
+                                let _ = crate::workspace::apply_workspace_secrets(
+                                    &bg_conn,
+                                    &project_dir,
+                                    env_profile.as_deref(),
+                                );
+                            }
+                            match crate::workspace::attach_single_workspace_entry(
+                                &bg_conn,
+                                &entry,
+                                &project_dir,
+                                env_profile.as_deref(),
+                            ) {
+                                Ok(()) => {
+                                    let db_info = crate::catalog::load_single_database_metadata(
+                                        &bg_conn,
+                                        &alias,
+                                        is_quack,
+                                        false,
+                                    )
+                                    .unwrap_or_else(|| crate::catalog::DatabaseInfo {
+                                        name: alias.clone(),
+                                        db_type: entry.attach_type.clone(),
+                                        path: None,
+                                        is_active: false,
+                                        readonly: entry.read_only,
+                                        tables: Vec::new(),
+                                        views: Vec::new(),
+                                        triggers: Vec::new(),
+                                        snapshots: Vec::new(),
+                                        snapshots_loaded: !entry.attach_type.eq_ignore_ascii_case("ducklake"),
+                                    });
+                                    let db_type_for_cols = db_info.db_type.clone();
+                                    let db_name_for_cols = db_info.name.clone();
+                                    if ev_tx
+                                        .send(WorkspaceAttachEvent::Connected {
+                                            alias,
+                                            is_default: entry.default,
+                                            select_as_active,
+                                            db_info: Box::new(db_info),
+                                        })
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                    if !cancelled_bg.load(std::sync::atomic::Ordering::Acquire) {
+                                        let terms = crate::catalog::load_database_column_dictionary(
+                                            &bg_conn,
+                                            &db_name_for_cols,
+                                            &db_type_for_cols,
+                                        );
+                                        if !terms.is_empty() {
+                                            let _ = ev_tx.send(WorkspaceAttachEvent::ColumnsWarmed { terms });
+                                        }
+                                    }
+                                }
+                                Err(kind) => {
+                                    let failed = crate::workspace::FailedAttachment {
+                                        alias,
+                                        attach_type: entry.attach_type.clone(),
+                                        kind,
+                                        entry,
+                                    };
+                                    if ev_tx
+                                        .send(WorkspaceAttachEvent::Failed { failed })
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            let _ = ev_tx.send(WorkspaceAttachEvent::BatchIdle);
+                        }
+                        WorkspaceAttachCmd::LoadSnapshots { alias } => {
+                            let snaps = crate::catalog::load_ducklake_snapshots(
+                                &bg_conn,
+                                &alias,
+                                is_quack,
+                            );
+                            if ev_tx
+                                .send(WorkspaceAttachEvent::SnapshotsLoaded {
+                                    alias,
+                                    snapshots: snaps,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                finished_bg.store(true, std::sync::atomic::Ordering::Release);
+            })?;
+
+        Ok(Self {
+            cmd_tx: Some(cmd_tx),
+            ev_rx,
+            cancelled,
+            finished,
+            interrupt_handles,
+            handle: Some(handle),
+        })
+    }
+
+    pub(crate) fn send(&self, cmd: WorkspaceAttachCmd) -> bool {
+        self.cmd_tx
+            .as_ref()
+            .map(|tx| tx.send(cmd).is_ok())
+            .unwrap_or(false)
+    }
+
+    /// Gracefully shuts down the background worker on IDE exit, interrupting all active parallel
+    /// attach slots without hanging if a remote socket handshake ignores DuckDB's interrupt signal.
+    pub(crate) fn shutdown(mut self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.cmd_tx = None;
+        if let Ok(guard) = self.interrupt_handles.lock() {
+            for h in guard.iter() {
+                h.interrupt();
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(150);
+        while !self.finished.load(std::sync::atomic::Ordering::Acquire)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if self.finished.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

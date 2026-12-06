@@ -96,6 +96,9 @@ pub struct WorkspaceAttachment {
     pub trusted_connection: bool,
     pub default: bool,
     pub enabled: bool,
+    /// When `true`, `duckpack explore` displays this catalog in the Explorer sidebar
+    /// as a lazy placeholder (`Enter` / `r` connects on demand) instead of auto-attaching at launch.
+    pub lazy: bool,
 }
 
 impl Default for WorkspaceAttachment {
@@ -123,6 +126,7 @@ impl Default for WorkspaceAttachment {
             trusted_connection: false,
             default: false,
             enabled: true,
+            lazy: false,
         }
     }
 }
@@ -132,6 +136,14 @@ impl Default for WorkspaceAttachment {
 pub struct WorkspaceConfig {
     pub secrets: Vec<WorkspaceSecret>,
     pub attachments: Vec<WorkspaceAttachment>,
+}
+
+/// Pre-validated workspace configuration handed to the interactive IDE so the TUI opens
+/// immediately and attaches `[[secrets]]` / `[[attach]]` entries asynchronously in the background.
+#[derive(Debug, Clone)]
+pub struct DeferredWorkspacePlan {
+    pub config: WorkspaceConfig,
+    pub requested_catalog: Option<String>,
 }
 
 /// Categorizes why a declarative `[[attach]]` entry failed to mount at startup.
@@ -493,6 +505,7 @@ fn parse_attachment_entry(val: &toml::Value, section_label: &str) -> Result<Work
             .unwrap_or(false),
         default: tbl.get("default").and_then(|v| v.as_bool()).unwrap_or(false),
         enabled: tbl.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+        lazy: tbl.get("lazy").and_then(|v| v.as_bool()).unwrap_or(false),
     })
 }
 
@@ -641,7 +654,7 @@ pub fn apply_workspace_secrets(
     ))
 }
 
-fn apply_workspace_secrets_from_config(
+pub fn apply_workspace_secrets_from_config(
     conn: &Connection,
     cfg: &WorkspaceConfig,
     project_dir: &Path,
@@ -795,13 +808,35 @@ pub fn resolve_attachment_quack_endpoint(entry: &WorkspaceAttachment) -> Option<
     None
 }
 
-/// Attaches a single `WorkspaceAttachment` into `conn` with strict per-alias credential isolation.
-pub fn attach_single_workspace_entry(
-    conn: &Connection,
+/// Checks which `*_env` variables referenced by `entry` are currently unset (0ms local lookup).
+pub fn check_missing_env_vars(
     entry: &WorkspaceAttachment,
     project_dir: &Path,
     env_profile: Option<&str>,
-) -> std::result::Result<(), AttachmentIssueKind> {
+) -> Vec<String> {
+    let mut missing = Vec::new();
+    for env_opt in [
+        &entry.token_env,
+        &entry.password_env,
+        &entry.dsn_env,
+        &entry.username_env,
+    ] {
+        if let Some(var) = env_opt {
+            if resolve_workspace_env_var(project_dir, env_profile, var).is_none() {
+                missing.push(var.clone());
+            }
+        }
+    }
+    missing
+}
+
+/// Resolves credentials and compiles a single `WorkspaceAttachment` into an `AttachPlan`
+/// without executing it yet (enabling upfront extension pre-loading and parallel `ATTACH` fan-out).
+pub fn build_workspace_attach_plan(
+    entry: &WorkspaceAttachment,
+    project_dir: &Path,
+    env_profile: Option<&str>,
+) -> std::result::Result<crate::connectors::AttachPlan, AttachmentIssueKind> {
     let provider = crate::connectors::AttachProviderKind::from_type_str(&entry.attach_type)
         .map_err(|e| AttachmentIssueKind::ConnectionFailed(e.to_string()))?;
 
@@ -856,8 +891,18 @@ pub fn attach_single_workspace_entry(
         base_dir: Some(project_dir.to_path_buf()),
     };
 
-    let plan = crate::connectors::plan_attach(&spec)
-        .map_err(|e| AttachmentIssueKind::ConnectionFailed(e.to_string()))?;
+    crate::connectors::plan_attach(&spec)
+        .map_err(|e| AttachmentIssueKind::ConnectionFailed(e.to_string()))
+}
+
+/// Attaches a single `WorkspaceAttachment` into `conn` with strict per-alias credential isolation.
+pub fn attach_single_workspace_entry(
+    conn: &Connection,
+    entry: &WorkspaceAttachment,
+    project_dir: &Path,
+    env_profile: Option<&str>,
+) -> std::result::Result<(), AttachmentIssueKind> {
+    let plan = build_workspace_attach_plan(entry, project_dir, env_profile)?;
     crate::connectors::execute_attach_plan(conn, &plan, Some(project_dir))
         .map_err(|e| AttachmentIssueKind::ConnectionFailed(e.to_string()))?;
     Ok(())

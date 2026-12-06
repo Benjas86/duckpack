@@ -196,13 +196,14 @@ trusted_connection = true
 insecure = true                               # Sets TrustServerCertificate=yes
 read_only = true
 
-# Remote read-only frozen DuckLake over HTTPS
+# Remote read-only frozen DuckLake over HTTPS (lazy = true connects on demand in IDE)
 [[attach]]
 alias = "tpch_public"
 type = "ducklake"
 backend = "file"
 path = "https://blobs.duckdb.org/datalake/tpch-sf1.ducklake"
 read_only = true
+lazy = true
 ```
 
 ### Environment Layering (`[[env.<profile>.secrets]]` & `[[env.<profile>.attach]]`)
@@ -227,10 +228,16 @@ alias = "dev_scratch"
 enabled = false
 ```
 
-### In-Memory Workspace Mode & Resilient Startup
+### In-Memory Workspace Mode, Instant Async Launch & Lazy Catalogs
 
-- **Zero Stray `local.duckdb` Files:** When `[[attach]]` is defined and neither `--db` nor `[target].db` is set, `duckpack explore` (and Python `duckpack.explore()`) automatically opens a clean `:memory:` session and mounts every declared catalog.
-- **Resilient Startup:** Offline services (`⚠️ sales_lake (offline — Enter/r to retry)`) and missing `*_env` vars (`🔒 finance_lake (missing QUACK_FINANCE_TOKEN)`) never abort startup. Shared team `duckpack.toml` files work even when a developer only holds tokens for a subset of catalogs.
+- **Zero Stray `local.duckdb` Files:** When `[[attach]]` is defined and neither `--db` nor `[target].db` is set, `duckpack explore` (and Python `duckpack.explore()`) automatically opens a clean `:memory:` session and mounts your declared catalogs.
+- **Instant Launch with Parallel Background Attaching & Incremental Metadata:** `duckpack explore` validates `duckpack.toml` hygiene upfront and opens the Terminal IDE immediately — even with 5–6+ remote DuckLake or Quack catalogs. Extensions (`ducklake`, `quack`, `httpfs`, etc.) and `[[secrets]]` pre-load once, then up to **6 catalogs attach in parallel** so a slow or offline server never stalls healthy catalogs. Each newly mounted catalog introspects **only itself** (eliminating $O(N^2)$ workspace re-scans), warms column autocomplete asynchronously in a second pass, defers `📸 Snapshots` until expanded or opened with `t`, and caches expanded table columns in memory:
+  - `⠋ sales_lake (ducklake — connecting...)` — animated spinner while attaching in parallel
+  - `○ hr_lake (ducklake — waiting...)` — queued when >6 catalogs attach concurrently
+  - `🌊 sales_lake [Active]` — mounted and ready to query (auto-expands tables)
+  - `⚠️ ops_quack (offline — Enter/r to retry)` — offline server (non-blocking retry on `Enter`/`r`)
+  - `🔒 finance_lake (missing QUACK_FINANCE_TOKEN)` — missing env var detected immediately at launch
+- **On-Demand Lazy Catalogs (`lazy = true`):** Add `lazy = true` to any `[[attach]]` (or `[[env.<profile>.attach]]`) entry you only connect to occasionally. It appears immediately in Explorer as `💤 archive_lake (ducklake — Enter to connect)` without delaying startup, and connects asynchronously when you press `Enter` or `r`. Detaching a connected workspace catalog with `d` moves it back to a `💤` lazy node so you can reconnect anytime. (Headless CLI commands like `diff`, `apply`, and `query` still attach enabled catalogs normally.)
 - **Opt-In TUI Round-Trip (`Ctrl+S`):** Inside `Ctrl+A` (Attach Database) and `Ctrl+K` (Cloud Secrets), toggle **`[X] Save to duckpack.toml (Ctrl+S)`** to append/update the entry in `duckpack.toml` (respecting `--env`) and store its secret values in `.env` (`0600` permissions) automatically.
 
 ---

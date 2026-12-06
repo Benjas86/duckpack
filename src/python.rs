@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use crate::diff as schema_diff;
 use crate::engine::{self, DbExecutor};
 use crate::session::{
-    apply_catalogs_with_executor, format_non_terminal_summary, open_explore_session, TerminalGuard,
+    apply_catalogs_with_executor, format_non_terminal_summary, open_explore_session,
+    open_explore_session_deferred, TerminalGuard,
 };
 
 create_exception!(duckpack, Error, PyException);
@@ -806,7 +807,7 @@ pub fn explore(
             .map_err(|e| ExecutionError::new_err(format!("Terminal backend error: {}", e)))?;
 
         let ide_res = py.allow_threads(|| -> anyhow::Result<()> {
-            let opened = open_explore_session(
+            let opened = open_explore_session_deferred(
                 &p_dir,
                 env,
                 &spec,
@@ -815,7 +816,7 @@ pub fn explore(
                 true,
             )?;
 
-            crate::ide::run_ide_loop_with_workspace(
+            crate::ide::run_ide_loop_with_deferred_workspace(
                 &mut terminal,
                 &opened.conn,
                 &p_dir,
@@ -823,6 +824,7 @@ pub fn explore(
                 spec.disable_ssl,
                 env,
                 opened.ws_report,
+                opened.deferred_workspace,
             )
         });
 
@@ -867,20 +869,27 @@ pub fn explore(
                 engine::restore_quack_temp_bridge(&conn);
             }
 
-            let ws_report = crate::workspace::apply_workspace_attachments(&conn, &p_dir, env).ok();
+            let deferred_ws = crate::workspace::load_workspace_config(&p_dir, env)
+                .ok()
+                .filter(|cfg| !cfg.secrets.is_empty() || !cfg.attachments.is_empty())
+                .map(|config| crate::workspace::DeferredWorkspacePlan {
+                    config,
+                    requested_catalog: req_catalog.clone(),
+                });
 
             if let Some(cat) = &req_catalog {
                 let _ = conn.execute_batch(&format!("USE \"{}\";", cat.replace('\"', "\"\"")));
             }
 
-            let loop_res = crate::ide::run_ide_loop_with_workspace(
+            let loop_res = crate::ide::run_ide_loop_with_deferred_workspace(
                 &mut terminal,
                 &conn,
                 &p_dir,
                 &active_db_target,
                 is_bridge,
                 env,
-                ws_report,
+                None,
+                deferred_ws,
             );
 
             if is_bridge {

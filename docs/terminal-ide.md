@@ -68,7 +68,7 @@ duckpack explore --env staging
 | | `Ctrl+W` | Close active query tab |
 | | `Ctrl+N` / `Ctrl+P` | Switch to **Next** / **Previous** tab |
 | **Explorer** | `Up` / `Down` | Navigate catalogs, groups, tables, columns, snapshots, buckets, and project files |
-| | `Enter` / `Space` | Expand/collapse folder, open SQL file, or retry offline workspace placeholder |
+| | `Enter` / `Space` | Expand/collapse folder, open SQL file, connect a `💤` lazy catalog, or retry an offline/missing-env workspace node |
 | | `a` / `n` | **Quick Add Asset Modal** (Project mode: Table, View, Macro, Trigger, Sequence, Schema, Query, Seed) |
 | | `W` / `w` | Cycle Explorer width presets (`25%` → `35%` → `50%` → `25%`) |
 | | `+` / `=` / `]` | Widen Explorer by +5% (up to 60%) |
@@ -81,7 +81,7 @@ duckpack explore --env staging
 | | `Ctrl+A` | **Attach Database** modal with Provider Presets & optional `Ctrl+S` save to `duckpack.toml` |
 | | `Ctrl+K` | **Cloud Secrets & S3 Buckets** modal with masked keys & optional `Ctrl+S` save to `duckpack.toml` |
 | | `Ctrl+U` | **Quack RBAC & Live Session Monitor** (`←`/`→` or `[`/`]` cycles attached Quack & DuckLake-on-Quack servers; read-only server audit view with `[y/N]` break-glass disable/role override, self-lockout protection, and Admin-Only enforcement) |
-| | `d` | **Detach** selected database from session |
+| | `d` | **Detach** selected database from session (workspace catalogs become `💤` lazy nodes so you can reconnect anytime) |
 | | `b` | **Cycle Target Catalog** for diff/apply operations |
 | | `r` / `R` | **Refresh Explorer** (also invalidates MSSQL/Postgres/MySQL/MotherDuck/Quack catalog caches & retries failed workspace nodes) |
 | **In-IDE Diff & Apply** | `Space` | Toggle item `[x]` / `[ ]` with automatic dependency locking `[L]` |
@@ -137,13 +137,16 @@ Pressing **`r`** in Database mode (or executing DDL) refreshes cached metadata a
 - **MySQL:** `CALL mysql_clear_cache();`
 - **MotherDuck:** `REFRESH DATABASES;`
 
-### Resilient Workspace Placeholders
+### Instant Async Workspace Startup, Lazy Catalogs & Resilient Placeholders
 
-When launching with declarative `[[attach]]` entries in `duckpack.toml`, offline containers or missing `*_env` credentials never crash startup — they appear directly in Explorer as actionable nodes:
-- `⚠️ sales_lake (offline — Enter/r to retry)`
-- `🔒 hr_lake (missing QUACK_HR_TOKEN)`
+When launching `duckpack explore` with declarative `[[attach]]` entries in `duckpack.toml`, DuckPack validates TOML/secret hygiene upfront and opens the Terminal IDE immediately. Extensions and `[[secrets]]` pre-load once, then up to **6 catalogs attach in parallel** with incremental per-catalog metadata discovery (no $O(N^2)$ re-scans), deferred background column autocomplete warming, lazy-loaded `📸 Snapshots (Enter to load)` (also loaded automatically on `t`), and an in-memory Explorer column cache. The sidebar shows live connection state for every declared catalog:
+- `⠋ sales_lake (ducklake — connecting...)` — currently connecting in parallel
+- `○ hr_lake (ducklake — waiting...)` — queued when more than 6 catalogs attach at once
+- `💤 archive_lake (ducklake — Enter to connect)` — declared with `lazy = true` (or detached via `d`); connects on demand in the background when you press **`Enter`** or **`r`**
+- `⚠️ ops_quack (offline — Enter/r to retry)` — unreachable server; never blocks other catalogs
+- `🔒 finance_lake (missing QUACK_FINANCE_TOKEN)` — missing env var detected upfront
 
-Press **`Enter`** or **`r`** on any placeholder node once the container is up or `.env` is updated to mount it live.
+Press **`Enter`** or **`r`** on any lazy, offline, or missing-env node to connect/retry it asynchronously without freezing the editor.
 
 ### Non-Blocking Background Queries & Guarded Cancellation (`Esc` → `[y/N]`)
 

@@ -1458,6 +1458,7 @@ fn test_database_picker_modal_state() {
             views: vec![],
             triggers: vec![],
             snapshots: vec![],
+            snapshots_loaded: true,
         },
         crate::catalog::DatabaseInfo {
             name: "analytics_db".to_string(),
@@ -1469,6 +1470,7 @@ fn test_database_picker_modal_state() {
             views: vec![],
             triggers: vec![],
             snapshots: vec![],
+            snapshots_loaded: true,
         },
         crate::catalog::DatabaseInfo {
             name: "mssql_db".to_string(),
@@ -1480,6 +1482,7 @@ fn test_database_picker_modal_state() {
             views: vec![],
             triggers: vec![],
             snapshots: vec![],
+            snapshots_loaded: true,
         },
     ];
 
@@ -2112,6 +2115,7 @@ fn test_ducklake_snapshots_explorer_and_time_travel_modal() {
         views: vec![],
         triggers: vec![],
         snapshots: snaps.clone(),
+        snapshots_loaded: true,
     };
 
     let mem_info = crate::catalog::DatabaseInfo {
@@ -2124,6 +2128,7 @@ fn test_ducklake_snapshots_explorer_and_time_travel_modal() {
         views: vec![],
         triggers: vec![],
         snapshots: vec![],
+        snapshots_loaded: true,
     };
 
     let meta = ExplorerMetadata {
@@ -2757,5 +2762,333 @@ fn test_export_modal_formats_directory_picker_and_page_plus_copy_exports() {
         assert!(max_s > 0, "Narrow help modal should be scrollable");
     }).unwrap();
 
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_deferred_async_workspace_attach_worker_and_lazy_nodes() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp_dir = std::env::temp_dir().join(format!("duckpack_async_ws_{}", ts));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    // Seed two real local DuckDB files (one eager, one lazy)
+    let eager_db = temp_dir.join("sales.duckdb");
+    let lazy_db = temp_dir.join("archive.duckdb");
+    {
+        let c1 = Connection::open(&eager_db).unwrap();
+        c1.execute_batch("CREATE TABLE orders (id INTEGER, total DOUBLE);").unwrap();
+        let c2 = Connection::open(&lazy_db).unwrap();
+        c2.execute_batch("CREATE TABLE old_orders (id INTEGER);").unwrap();
+    }
+
+    let toml_content = format!(
+        r#"[project]
+name = "async_ws_test"
+
+[[attach]]
+alias = "sales_db"
+type = "duckdb"
+path = "{}"
+default = true
+
+[[attach]]
+alias = "missing_tok"
+type = "quack"
+host = "127.0.0.1"
+port = 19999
+token_env = "DUCKPACK_UNSET_ASYNC_WS_TOKEN"
+
+[[attach]]
+alias = "archive_db"
+type = "duckdb"
+path = "{}"
+lazy = true
+"#,
+        eager_db.to_string_lossy().replace('\\', "/"),
+        lazy_db.to_string_lossy().replace('\\', "/"),
+    );
+    std::fs::write(temp_dir.join("duckpack.toml"), toml_content).unwrap();
+
+    // 1. Deferred session opener validates TOML upfront without blocking on ATTACH
+    let spec = crate::engine::TargetSpec {
+        db: ":memory:".to_string(),
+        token: None,
+        disable_ssl: false,
+        catalogs: vec![],
+        is_quack: false,
+        is_motherduck: false,
+    };
+    let opened = crate::session::open_explore_session_deferred(
+        &temp_dir,
+        None,
+        &spec,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    let plan = opened
+        .deferred_workspace
+        .expect("Deferred workspace plan should be present");
+    assert_eq!(plan.config.attachments.len(), 3);
+    assert!(!plan.config.attachments[0].lazy);
+    assert!(plan.config.attachments[2].lazy);
+
+    // Confirm sales_db is NOT attached synchronously yet (instant boot!)
+    let initial_meta = load_explorer_metadata(&opened.conn, &temp_dir, false);
+    assert!(
+        !initial_meta.databases.iter().any(|d| d.name == "sales_db"),
+        "Deferred session must not attach catalogs before TUI opens"
+    );
+
+    // 2. Verify upfront missing-env detection & Explorer node rendering for Connecting/Waiting/Lazy
+    let missing = crate::workspace::check_missing_env_vars(
+        &plan.config.attachments[1],
+        &temp_dir,
+        None,
+    );
+    assert_eq!(missing, vec!["DUCKPACK_UNSET_ASYNC_WS_TOKEN".to_string()]);
+
+    let pending = vec![
+        PendingWorkspaceNode {
+            entry: plan.config.attachments[0].clone(),
+            state: PendingAttachState::Connecting,
+        },
+        PendingWorkspaceNode {
+            entry: plan.config.attachments[1].clone(),
+            state: PendingAttachState::Waiting,
+        },
+        PendingWorkspaceNode {
+            entry: plan.config.attachments[2].clone(),
+            state: PendingAttachState::Lazy,
+        },
+    ];
+    let mut col_cache = ExplorerColumnCache::new();
+    let mut items = rebuild_explorer_nodes_with_mode(
+        &initial_meta,
+        &HashSet::new(),
+        &HashSet::new(),
+        &opened.conn,
+        false,
+        true,
+        &mut col_cache,
+    );
+    insert_pending_workspace_nodes(&mut items, &pending, 0);
+    assert!(items.iter().any(|n| {
+        matches!(
+            &n.node_type,
+            NodeType::PendingAttachment { alias, state: PendingAttachState::Connecting, .. } if alias == "sales_db"
+        ) && n.display.contains("connecting...")
+    }));
+    assert!(items.iter().any(|n| {
+        matches!(
+            &n.node_type,
+            NodeType::PendingAttachment { alias, state: PendingAttachState::Waiting, .. } if alias == "missing_tok"
+        ) && n.display.contains("waiting...")
+    }));
+    assert!(items.iter().any(|n| {
+        matches!(
+            &n.node_type,
+            NodeType::PendingAttachment { alias, state: PendingAttachState::Lazy, .. } if alias == "archive_db"
+        ) && n.display.contains("Enter to connect")
+    }));
+    // Render styled lines cleanly
+    for item in &items {
+        let line = render_explorer_node_line(item, 0);
+        assert!(!line.spans.is_empty());
+    }
+
+    // 3. Seed two more DuckDB files so we test TRUE PARALLEL fan-out (3 concurrent attaches + 1 failure)
+    let hr_db = temp_dir.join("hr.duckdb");
+    let fin_db = temp_dir.join("finance.duckdb");
+    {
+        let c3 = Connection::open(&hr_db).unwrap();
+        c3.execute_batch("CREATE TABLE employees (emp_id INTEGER, dept VARCHAR);").unwrap();
+        let c4 = Connection::open(&fin_db).unwrap();
+        c4.execute_batch("CREATE TABLE ledger (entry_id INTEGER, amount DOUBLE);").unwrap();
+    }
+    let hr_entry = crate::workspace::WorkspaceAttachment {
+        alias: "hr_db".to_string(),
+        attach_type: "duckdb".to_string(),
+        path: Some(hr_db.to_string_lossy().to_string()),
+        ..Default::default()
+    };
+    let fin_entry = crate::workspace::WorkspaceAttachment {
+        alias: "fin_db".to_string(),
+        attach_type: "duckdb".to_string(),
+        path: Some(fin_db.to_string_lossy().to_string()),
+        ..Default::default()
+    };
+
+    let worker = execution::WorkspaceAttachWorker::spawn(
+        &opened.conn,
+        temp_dir.clone(),
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(worker.send(execution::WorkspaceAttachCmd::AttachStartup {
+        secrets_config: plan.config.clone(),
+        entries: vec![
+            plan.config.attachments[0].clone(),
+            hr_entry,
+            fin_entry,
+            plan.config.attachments[1].clone(), // missing env var -> immediate Failed
+        ],
+    }));
+
+    let mut live_meta = initial_meta;
+    let mut connected_aliases: HashSet<String> = HashSet::new();
+    let mut warmed_terms: Vec<String> = Vec::new();
+    let mut saw_failed_missing = false;
+    let mut saw_idle = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !saw_idle && std::time::Instant::now() < deadline {
+        if let Ok(ev) = worker.ev_rx.recv_timeout(Duration::from_millis(500)) {
+            match ev {
+                execution::WorkspaceAttachEvent::Connected {
+                    alias,
+                    is_default,
+                    db_info,
+                    ..
+                } => {
+                    if alias == "sales_db" {
+                        assert!(is_default);
+                        assert!(db_info.tables.iter().any(|t| t.name == "orders"));
+                    }
+                    merge_database_into_metadata(&mut live_meta, *db_info);
+                    connected_aliases.insert(alias);
+                }
+                execution::WorkspaceAttachEvent::ColumnsWarmed { terms } => {
+                    warmed_terms.extend(terms.clone());
+                    merge_dictionary_terms(&mut live_meta, terms);
+                }
+                execution::WorkspaceAttachEvent::Failed { failed }
+                    if failed.alias == "missing_tok" =>
+                {
+                    saw_failed_missing = true;
+                }
+                execution::WorkspaceAttachEvent::BatchIdle => {
+                    saw_idle = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_idle, "Parallel attach batch should finish cleanly");
+    assert!(saw_failed_missing, "Missing-env entry should emit Failed without stalling siblings");
+    assert!(connected_aliases.contains("sales_db"));
+    assert!(connected_aliases.contains("hr_db"));
+    assert!(connected_aliases.contains("fin_db"));
+    assert!(
+        warmed_terms.iter().any(|t| t == "orders.total")
+            && warmed_terms.iter().any(|t| t == "employees.dept")
+            && warmed_terms.iter().any(|t| t == "ledger.amount"),
+        "Deferred column warming should populate autocomplete terms for all parallel catalogs: {:?}",
+        warmed_terms
+    );
+
+    // 4. Verify Explorer column cache avoids re-querying DuckDB on subsequent rebuilds
+    let mut exp_groups = HashSet::new();
+    exp_groups.insert("db:sales_db".to_string());
+    exp_groups.insert("sales_db:Tables".to_string());
+    let mut exp_tables = HashSet::new();
+    exp_tables.insert("sales_db.main.orders".to_string());
+    let nodes_cached = rebuild_explorer_nodes_with_mode(
+        &live_meta,
+        &exp_groups,
+        &exp_tables,
+        &opened.conn,
+        false,
+        true,
+        &mut col_cache,
+    );
+    assert!(nodes_cached.iter().any(|n| n.name == "total"));
+    assert!(
+        col_cache.contains_key(&(
+            "sales_db".to_string(),
+            "main".to_string(),
+            "orders".to_string()
+        )),
+        "Expanded table columns must be cached in ExplorerColumnCache"
+    );
+
+    // 5. Verify lazy DuckLake Snapshots placeholder renders "(Enter to load)" when snapshots_loaded=false
+    let lazy_lake = crate::catalog::DatabaseInfo {
+        name: "lazy_lake".to_string(),
+        db_type: "ducklake".to_string(),
+        path: Some("ducklake:meta".to_string()),
+        is_active: false,
+        readonly: false,
+        tables: vec![],
+        views: vec![],
+        triggers: vec![],
+        snapshots: vec![],
+        snapshots_loaded: false,
+    };
+    merge_database_into_metadata(&mut live_meta, lazy_lake);
+    exp_groups.insert("db:lazy_lake".to_string());
+    let lake_nodes = rebuild_explorer_nodes_with_mode(
+        &live_meta,
+        &exp_groups,
+        &HashSet::new(),
+        &opened.conn,
+        false,
+        true,
+        &mut col_cache,
+    );
+    assert!(lake_nodes
+        .iter()
+        .any(|n| n.display.contains("Snapshots (Enter to load)")));
+
+    // 6. Trigger on-demand lazy connect via AttachSingle
+    assert!(worker.send(execution::WorkspaceAttachCmd::AttachSingle {
+        entry: plan.config.attachments[2].clone(),
+        reload_env_and_secrets: false,
+        select_as_active: true,
+    }));
+
+    let mut saw_connected_archive = false;
+    let mut saw_lazy_idle = false;
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(5);
+    while !saw_lazy_idle && std::time::Instant::now() < deadline2 {
+        if let Ok(ev) = worker.ev_rx.recv_timeout(Duration::from_millis(500)) {
+            match ev {
+                execution::WorkspaceAttachEvent::Connected {
+                    alias,
+                    select_as_active,
+                    db_info,
+                    ..
+                } if alias == "archive_db" => {
+                    assert!(select_as_active);
+                    assert!(db_info.tables.iter().any(|t| t.name == "old_orders"));
+                    saw_connected_archive = true;
+                }
+                execution::WorkspaceAttachEvent::BatchIdle => {
+                    saw_lazy_idle = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_connected_archive && saw_lazy_idle);
+
+    // Main connection immediately sees all 4 attached catalogs!
+    let count: i64 = opened
+        .conn
+        .query_row(
+            "SELECT count(*) FROM duckdb_databases() WHERE database_name IN ('sales_db', 'hr_db', 'fin_db', 'archive_db');",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 4);
+
+    worker.shutdown();
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
