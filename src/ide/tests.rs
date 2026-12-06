@@ -3774,3 +3774,57 @@ fn test_live_sql_diagnostics_and_quick_fixes() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_editor_tab_indent_dedent_block_and_auto_indent() {
+    use tui_textarea::{CursorMove, TextArea};
+
+    // 1. Soft-tab 4-space alignment on single cursor (col 0 -> +4, col 2 -> +2 to col 4)
+    let mut ta = TextArea::from(["SELECT"]);
+    ta.move_cursor(CursorMove::Jump(0, 0));
+    assert!(indent_editor(&mut ta));
+    assert_eq!(ta.lines(), &["    SELECT"]);
+    assert_eq!(ta.cursor(), (0, 4));
+
+    let mut ta2 = TextArea::from(["  WHERE"]);
+    ta2.move_cursor(CursorMove::Jump(0, 2));
+    assert!(indent_editor(&mut ta2));
+    assert_eq!(ta2.lines(), &["    WHERE"]);
+    assert_eq!(ta2.cursor(), (0, 4));
+
+    // 2. Shift+Tab single-line dedent removes up to 4 spaces (or 1 leading tab) and shifts cursor
+    assert!(dedent_editor(&mut ta));
+    assert_eq!(ta.lines(), &["SELECT"]);
+    assert_eq!(ta.cursor(), (0, 0));
+    assert!(!dedent_editor(&mut ta), "No leading whitespace -> no-op");
+
+    let mut ta_tab = TextArea::from(["\tFROM orders"]);
+    ta_tab.move_cursor(CursorMove::Jump(0, 5));
+    assert!(dedent_editor(&mut ta_tab));
+    assert_eq!(ta_tab.lines(), &["FROM orders"]);
+    assert_eq!(ta_tab.cursor(), (0, 4));
+
+    // 3. Multi-line block indent & dedent skips blank lines and preserves selection
+    let mut blk = TextArea::from(["SELECT", "id,", "", "name", "FROM users"]);
+    blk.move_cursor(CursorMove::Jump(1, 0));
+    blk.start_selection();
+    blk.move_cursor(CursorMove::Jump(3, 4));
+    assert!(indent_editor(&mut blk));
+    assert_eq!(
+        blk.lines(),
+        &["SELECT", "    id,", "", "    name", "FROM users"]
+    );
+    assert_eq!(blk.selection_range(), Some(((1, 4), (3, 8))));
+
+    // Dedent back while keeping selection intact
+    assert!(dedent_editor(&mut blk));
+    assert_eq!(blk.lines(), &["SELECT", "id,", "", "name", "FROM users"]);
+    assert_eq!(blk.selection_range(), Some(((1, 0), (3, 4))));
+
+    // 4. Auto-indent on Enter copies leading whitespace up to cursor
+    let mut auto = TextArea::from(["    AND status = 'open'"]);
+    auto.move_cursor(CursorMove::Jump(0, 23));
+    assert!(insert_auto_indented_newline(&mut auto));
+    assert_eq!(auto.lines(), &["    AND status = 'open'", "    "]);
+    assert_eq!(auto.cursor(), (1, 4));
+}

@@ -1,6 +1,6 @@
 [package]
 name = "duckpack"
-version = "0.3.7-dev11"
+version = "0.3.7-dev12"
 edition = "2024"
 
 [lib]

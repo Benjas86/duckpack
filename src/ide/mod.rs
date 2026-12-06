@@ -7,7 +7,8 @@ pub mod modals;
 pub use crate::catalog::*;
 pub use crate::query::*;
 pub(crate) use editor::{
-    EditorTab, FocusPane, generate_schema_visualizer,
+    EDITOR_INDENT_WIDTH, EditorTab, FocusPane, dedent_editor, generate_schema_visualizer,
+    indent_editor, insert_auto_indented_newline,
 };
 #[cfg(test)]
 pub(crate) use editor::{build_paginated_sql, extract_explicit_sql_limit, format_duckdb_value};
@@ -901,7 +902,11 @@ pub fn run_ide_loop_with_deferred_workspace(
     let mut focus = FocusPane::Editor;
     let mut status_msg = startup_status_override
         .or(initial_ws_summary)
-        .unwrap_or_else(|| String::from("Ready. Press 'Tab' to switch panes. 'Esc' to exit."));
+        .unwrap_or_else(|| {
+            String::from(
+                "Ready. Alt+1/2/3 or Alt+Arrows to switch panes. Tab indents in Editor. '?' for Help.",
+            )
+        });
 
     let multi_db_ui =
         meta.databases.len() > 1 || !pending_attachments.is_empty() || !failed_attachments.is_empty();
@@ -3374,6 +3379,33 @@ pub fn run_ide_loop_with_deferred_workspace(
                                 "Live SQL diagnostics: OFF (Alt+L to toggle)".to_string()
                             };
                             continue;
+                        } else if key.code == KeyCode::Char('1') {
+                            intellisense.close();
+                            focus = FocusPane::Explorer;
+                            continue;
+                        } else if key.code == KeyCode::Char('2') {
+                            focus = FocusPane::Editor;
+                            continue;
+                        } else if key.code == KeyCode::Char('3') {
+                            intellisense.close();
+                            focus = FocusPane::Results;
+                            continue;
+                        } else if key.code == KeyCode::Left {
+                            intellisense.close();
+                            focus = FocusPane::Explorer;
+                            continue;
+                        } else if key.code == KeyCode::Right {
+                            if focus == FocusPane::Explorer {
+                                focus = FocusPane::Editor;
+                            }
+                            continue;
+                        } else if key.code == KeyCode::Up {
+                            focus = FocusPane::Editor;
+                            continue;
+                        } else if key.code == KeyCode::Down {
+                            intellisense.close();
+                            focus = FocusPane::Results;
+                            continue;
                         } else if key.code == KeyCode::Char('i') || key.code == KeyCode::Char('I') {
                             intellisense.auto_enabled = !intellisense.auto_enabled;
                             if !intellisense.auto_enabled {
@@ -3406,15 +3438,24 @@ pub fn run_ide_loop_with_deferred_workspace(
                         continue;
                     }
 
-                    // Global Tab: accepts IntelliSense when open in Editor; otherwise cycles panes forward
+                    // Tab: in Editor accepts IntelliSense when open, otherwise inserts 4-space indent
+                    // (or indents selected block). In Explorer / Results cycles panes forward.
                     if key.code == KeyCode::Tab {
-                        if focus == FocusPane::Editor && intellisense.is_open {
-                            if let Some(msg) = accept_intellisense_selection(
-                                &mut tabs[active_tab_index],
-                                &mut intellisense,
-                            ) {
-                                status_msg = msg;
-                            } else {
+                        if focus == FocusPane::Editor {
+                            if intellisense.is_open {
+                                if let Some(msg) = accept_intellisense_selection(
+                                    &mut tabs[active_tab_index],
+                                    &mut intellisense,
+                                ) {
+                                    status_msg = msg;
+                                } else {
+                                    active_diagnostic = None;
+                                    if live_lint_enabled {
+                                        lint_dirty_since = Some(Instant::now());
+                                    }
+                                }
+                            } else if indent_editor(&mut tabs[active_tab_index].textarea) {
+                                tabs[active_tab_index].is_dirty = true;
                                 active_diagnostic = None;
                                 if live_lint_enabled {
                                     lint_dirty_since = Some(Instant::now());
@@ -3431,9 +3472,20 @@ pub fn run_ide_loop_with_deferred_workspace(
                         continue;
                     }
 
-                    // Global tab navigation (backward)
+                    // Shift+Tab (BackTab): in Editor unindents current line / selected block;
+                    // in Explorer / Results cycles panes backward.
                     if key.code == KeyCode::BackTab {
                         intellisense.close();
+                        if focus == FocusPane::Editor {
+                            if dedent_editor(&mut tabs[active_tab_index].textarea) {
+                                tabs[active_tab_index].is_dirty = true;
+                                active_diagnostic = None;
+                                if live_lint_enabled {
+                                    lint_dirty_since = Some(Instant::now());
+                                }
+                            }
+                            continue;
+                        }
                         focus = match focus {
                             FocusPane::Explorer => FocusPane::Results,
                             FocusPane::Editor => FocusPane::Explorer,
@@ -4477,10 +4529,23 @@ pub fn run_ide_loop_with_deferred_workspace(
                                         lint_dirty_since = Some(Instant::now());
                                     }
                                 }
-                            } else {
-                                if intellisense.is_open && key.code == KeyCode::Enter {
+                            } else if key.code == KeyCode::Enter
+                                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                                && !key.modifiers.contains(KeyModifiers::ALT)
+                            {
+                                if intellisense.is_open {
                                     intellisense.close();
                                 }
+                                if insert_auto_indented_newline(
+                                    &mut tabs[active_tab_index].textarea,
+                                ) {
+                                    tabs[active_tab_index].is_dirty = true;
+                                    active_diagnostic = None;
+                                    if live_lint_enabled {
+                                        lint_dirty_since = Some(Instant::now());
+                                    }
+                                }
+                            } else {
                                 let is_edit_trigger = matches!(
                                     key.code,
                                     KeyCode::Char(_) | KeyCode::Backspace
@@ -4681,10 +4746,12 @@ pub fn run_ide_loop_with_deferred_workspace(
 
         if format_query {
             let query = tabs[active_tab_index].textarea.lines().join("\n");
+            let mut fmt_opts = sqlformat::FormatOptions::default();
+            fmt_opts.indent = sqlformat::Indent::Spaces(EDITOR_INDENT_WIDTH as u8);
             let formatted = sqlformat::format(
                 &query,
                 &sqlformat::QueryParams::None,
-                &sqlformat::FormatOptions::default(),
+                &fmt_opts,
             );
             let active_file = tabs[active_tab_index].active_file.clone();
             tabs[active_tab_index].load_content(&formatted, active_file);

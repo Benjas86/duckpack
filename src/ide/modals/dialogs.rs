@@ -353,7 +353,8 @@ pub(crate) fn render_help_modal(f: &mut Frame, help_scroll: u16) -> u16 {
 
     let left_lines: Vec<Line<'static>> = vec![
         help_section_header("Navigation & Tabs", Color::Cyan),
-        help_row("Tab / S-Tab", "Cycle focus (Explorer / Editor / Results)", Color::Cyan),
+        help_row("Alt+1 / 2 / 3", "Focus Explorer (1) / Editor (2) / Results (3)", Color::Cyan),
+        help_row("Alt+◄/►/▲/▼", "Directional pane focus (Tab cycles non-Editor)", Color::Cyan),
         help_row("F2", "Switch attached DB for active tab", Color::Cyan),
         help_row("Ctrl+T / W", "Open new tab / close active tab", Color::Cyan),
         help_row("Ctrl+N / P", "Switch to next / previous tab", Color::Cyan),
@@ -365,7 +366,8 @@ pub(crate) fn render_help_modal(f: &mut Frame, help_scroll: u16) -> u16 {
         help_row("F9 / Alt+Ent", "Run statement at cursor (multi-stmt, CTE-safe)", Color::Green),
         help_row("Ctrl+O", "Export Results (CSV/Parquet/JSON/TSV + Dir)", Color::Green),
         help_row("Ctrl+S", "Save active query or project file", Color::Green),
-        help_row("Ctrl+F", "Auto-format SQL in editor", Color::Green),
+        help_row("Tab / S-Tab", "4-space indent / unindent (+ block & Enter auto)", Color::Green),
+        help_row("Ctrl+F", "Auto-format SQL in editor (4-space indent)", Color::Green),
         help_row("Ctrl+Space", "SQL IntelliSense popup (Tab accept, Alt+I auto)", Color::Green),
         help_row("F8 / Alt+.", "Jump to live SQL error / Quick-Fix typo", Color::Green),
         help_row("Alt+L", "Toggle live pre-execution SQL diagnostics", Color::Green),

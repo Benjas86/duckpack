@@ -46,7 +46,8 @@ duckpack explore --env staging
 
 | Scope | Shortcut | Action |
 | :--- | :--- | :--- |
-| **Global / Navigation** | `Tab` | Cycle focus between **Explorer**, **Editor**, and **Results** panes |
+| **Global / Navigation** | `Alt+1` / `2` / `3` | Jump focus directly to **Explorer** (`1`), **Editor** (`2`), or **Results** (`3`) |
+| | `Alt+◄/►/▲/▼` | Directional pane switching (`Tab` / `Shift+Tab` also cycle panes when in Explorer or Results) |
 | | `?` | Toggle the built-in Help Modal |
 | | `F3` / `1` | Switch Explorer to **Database Catalog** view (`target_db`, `memory`, attached DBs) |
 | | `F4` / `2` | Switch Explorer to **Project Files** view (`schemas/`, `sequences/`, `tables/`, `views/`, `macros/`, `triggers/`, `queries/`, `seeds/`, `duckpack.toml`) |
@@ -61,7 +62,8 @@ duckpack explore --env staging
 | | `F2` | **Database Quick-Picker:** switch active tab's target catalog (`▲`/`▼` or `j`/`k`, `Enter`) |
 | | `Ctrl+Space` / `Alt+I` | **SQL IntelliSense Dropdown:** context-aware floating popup (auto-opens on `.` and 2+ chars; `Tab` accepts, `↑`/`↓` + `Enter` picks, `Esc` dismisses; `Alt+I` toggles auto-trigger) |
 | | `F8` / `Alt+.` / `Alt+L` | **Live SQL Diagnostics & Quick-Fix:** debounced background syntax & binder checks (`conn.prepare()`, zero execution); `F8` jumps to error, `Alt+.` opens `🔧` Quick-Fix suggestions (or click the red diagnostics bar / press `Ctrl+Space` on the typo), `Alt+L` toggles live checking |
-| | `Ctrl+F` | **Auto-format** SQL statement |
+| | `Tab` / `Shift+Tab` | **SQL Indentation:** 4-space soft-tab indent / unindent (supports multi-line block indent on selections, auto-indent on `Enter`; `Tab` still accepts IntelliSense when popup is open) |
+| | `Ctrl+F` | **Auto-format** SQL statement (4-space indent) |
 | | `Ctrl+S` | **Save** active query or project file to disk (clears dirty `*` badge) |
 | | `Ctrl+Y` / `Ctrl+C` | **Copy** selection to OS system clipboard |
 | | `Ctrl+V` | **Paste** from OS system clipboard |
