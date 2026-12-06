@@ -82,6 +82,7 @@ duckpack explore --env staging
 | | `Shift + Left` / `Right` | Fast horizontal scroll (10 chars) |
 | | `Home` | Snap horizontal scroll back to column 0 |
 | | `q` / `s` | Generate catalog-qualified `SELECT` query into editor (or query a DuckLake snapshot) |
+| | `i` | **Column Stats Profiler:** async `SUMMARIZE` modal with Null-% bars, quartiles, and ASCII sparkline histograms / Top-N frequency charts (`Enter` drills into column, `f` toggles 100k Sample ↔ Full Exact, `q` opens `SUMMARIZE` SQL, `Esc` cancels/closes) |
 | | `t` | **DuckLake Time-Travel Modal:** `AT (VERSION => N)`, `AT (TIMESTAMP => TIMESTAMPTZ '...')`, `ducklake_table_changes(...)` |
 | | `Ctrl+A` | **Attach Database** modal with Provider Presets & optional `Ctrl+S` save to `duckpack.toml` |
 | | `Ctrl+K` | **Cloud Secrets & S3 Buckets** modal with masked keys & optional `Ctrl+S` save to `duckpack.toml` |
@@ -100,6 +101,7 @@ duckpack explore --env staging
 | | `Home` / `End` | Jump to first / last column |
 | | `PgUp` / `PgDn` | Fast vertical page scroll |
 | | `n` / `p` | Next / Previous result page (`l` cycles Page Limit: 500 / 2k / 10k / 50k / All) |
+| | `i` | **Profile Query Results:** open the Column Stats Profiler on the active query (or loaded page) |
 | | `y` / `Ctrl+C` | Copy selected Results row as TSV to the system clipboard (Excel/Sheets ready) |
 | | `Ctrl+O` | **Export Results Modal:** choose **CSV**, **Parquet**, **JSON**, **NDJSON**, or **Clipboard (TSV)**, **Full Query (`COPY`)** vs **Current Page**, plus an interactive **Directory Picker** (`Ctrl+B` / `F2`) and folder presets (`Ctrl+P`) |
 | **Mouse** | Wheel / `Shift+Wheel` | Vertical and horizontal scrolling in focused pane |
@@ -176,6 +178,14 @@ After ~400ms of typing idle, DuckPack runs DuckDB's real Parser + Binder via `co
 - **Inline Red Highlight & Diagnostics Bar:** When a syntax or binding error is detected (e.g., `client_id` instead of `ClientID`, a misspelled table name, or `SELEC`), DuckPack underlines the offending token in bold red and shows a 1-line red diagnostics strip at the bottom of the Editor (taking 0 rows when your SQL is valid).
 - **Jump & One-Key Quick-Fix:** Press **`F8`** to jump directly to the error, or press **`Alt+.`** (or click the red diagnostics bar, or press `Ctrl+Space` on the broken token) to open ranked **`🔧` Quick-Fix** suggestions powered by DuckDB's `Candidate bindings` / `Did you mean` + fuzzy Jaro-Winkler matching (`Enter`/`Tab` applies the fix immediately).
 - **Toggle Anytime:** Press **`Alt+L`** to toggle live SQL diagnostics on/off.
+
+### On-Demand Table & Column Stats Profiler (`i`)
+
+Press **`i`** on any **table**, **view**, or **column** in Explorer (or inside the **Results** pane) to open the async **Column Stats Profiler** without leaving the TUI:
+- **Fast & Safe by Default:** Runs DuckDB's `SUMMARIZE` asynchronously on a cloned connection in **100k Sample** mode (instant on local tables and safe on multi-GB DuckLakes/S3/MSSQL), with **`f`** to toggle **Full Exact** scan and **`Esc`** to cancel mid-flight.
+- **Visual Column Overview:** Shows color-coded types, visual **Null-% progress bars** (`██░░░░ 24.0%`), `approx_unique`, `min`, `median (p50)`, `max`, `Q25`/`Q75`, `avg`, and `stddev`.
+- **Single-Column Distribution Charts (`Enter`):** Runs a single-column query (Parquet column-pruned for DuckLake/S3, cached per column) to render **16-bin ASCII sparkline histograms** (`▁▂▄█▇▅▃▁`) for numeric and temporal columns, or **Top-6 frequency bars** for categorical/string columns. Pressing **`i`** directly on a column in Explorer profiles only that column and loads its chart automatically.
+- **SQL Handoff (`q`):** Opens the exact `SUMMARIZE ...;` query in a new Editor tab if you want to refine or export it.
 
 ### Non-Blocking Background Queries & Guarded Cancellation (`Esc` → `[y/N]`)
 

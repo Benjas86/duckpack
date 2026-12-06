@@ -379,6 +379,7 @@ pub(crate) fn render_help_modal(f: &mut Frame, help_scroll: u16) -> u16 {
         help_row("◄ / ►", "Scroll columns (Shift+◄/► fast)", Color::LightMagenta),
         help_row("Home / End", "Jump to first / last column", Color::LightMagenta),
         help_row("n / p / l", "Next/Prev page, 'l' cycle limit (500..All)", Color::LightMagenta),
+        help_row("i", "Column Stats Profiler (null bars, histograms)", Color::LightMagenta),
         help_row("y / Ctrl+C", "Copy selected row as TSV to clipboard", Color::LightMagenta),
     ];
 
@@ -389,6 +390,7 @@ pub(crate) fn render_help_modal(f: &mut Frame, help_scroll: u16) -> u16 {
         help_row("Enter / Space", "Expand, open file, connect lazy, or retry", Color::Yellow),
         help_row("Shift+E / c,C", "Expand all groups / Collapse all trees", Color::Yellow),
         help_row("q / s", "Query table or DuckLake snapshot", Color::Yellow),
+        help_row("i", "Profile table, view, or single column (stats)", Color::Yellow),
         help_row("t", "DuckLake Time-Travel & snapshot diff", Color::Yellow),
         help_row("r / Shift+R", "Refresh selected catalog (r) or ALL (R)", Color::Yellow),
         help_row("Shift+A", "Connect all lazy workspace catalogs", Color::Yellow),

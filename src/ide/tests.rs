@@ -3828,3 +3828,163 @@ fn test_editor_tab_indent_dedent_block_and_auto_indent() {
     assert_eq!(auto.lines(), &["    AND status = 'open'", "    "]);
     assert_eq!(auto.cursor(), (1, 4));
 }
+
+#[test]
+fn test_column_profiler_summarize_histograms_top_values_and_render() {
+    use crate::ide::modals::profiler::{
+        compute_in_memory_profile, format_null_bar, render_sparkline,
+        run_column_distribution_on_conn, run_summarize_on_conn, ColumnDistribution,
+        ProfilerModalAction, ProfilerModalState, ProfilerSource,
+    };
+    use ratatui::crossterm::event::KeyEvent;
+
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE sales (
+            amount DOUBLE,
+            status VARCHAR,
+            created_at DATE
+        );
+        INSERT INTO sales
+        SELECT
+            CASE WHEN i <= 25 THEN i * 10.5 ELSE NULL END,
+            CASE
+                WHEN i <= 15 THEN 'shipped'
+                WHEN i <= 23 THEN 'pending'
+                WHEN i <= 27 THEN 'cancelled'
+                ELSE NULL
+            END,
+            CASE WHEN i <= 25 THEN DATE '2026-01-01' + CAST(i AS INTEGER) ELSE NULL END
+        FROM range(1, 31) t(i);
+        "#,
+    )
+    .unwrap();
+
+    // 1. Full-table SUMMARIZE stats
+    let table_src = ProfilerSource::Table {
+        label: "memory.sales".to_string(),
+        from_expr: "\"memory\".\"sales\"".to_string(),
+        target_database: "memory".to_string(),
+        is_temporary: false,
+        single_column: None,
+    };
+    let stats = run_summarize_on_conn(&conn, &table_src, true).unwrap();
+    assert_eq!(stats.len(), 3);
+    assert_eq!(stats[0].name, "amount");
+    assert_eq!(stats[0].count, 30);
+    assert!(
+        (stats[0].null_percentage - 16.67).abs() < 0.5,
+        "Expected ~16.67% nulls for amount, got {}",
+        stats[0].null_percentage
+    );
+
+    // 2. Numeric 16-bin histogram sparkline
+    let amount_dist = run_column_distribution_on_conn(&conn, &table_src, &stats[0], true).unwrap();
+    match &amount_dist {
+        ColumnDistribution::NumericHistogram {
+            bins,
+            non_null_count,
+            peak_count,
+            ..
+        } => {
+            assert_eq!(bins.len(), 16);
+            assert_eq!(*non_null_count, 25);
+            assert!(*peak_count >= 1);
+            let spark = render_sparkline(bins);
+            assert_eq!(spark.chars().count(), 16);
+            assert!(spark.chars().any(|c| c == '█'));
+        }
+        other => panic!("Expected NumericHistogram for amount, got {:?}", other),
+    }
+
+    // 3. Categorical Top-N frequency distribution
+    let status_dist = run_column_distribution_on_conn(&conn, &table_src, &stats[1], true).unwrap();
+    match &status_dist {
+        ColumnDistribution::TopValues {
+            entries,
+            non_null_count,
+        } => {
+            assert_eq!(*non_null_count, 27);
+            assert_eq!(entries[0], ("shipped".to_string(), 15));
+            assert_eq!(entries[1], ("pending".to_string(), 8));
+            assert_eq!(entries[2], ("cancelled".to_string(), 4));
+        }
+        other => panic!("Expected TopValues for status, got {:?}", other),
+    }
+
+    // 4. Temporal 16-bin histogram
+    let date_dist = run_column_distribution_on_conn(&conn, &table_src, &stats[2], true).unwrap();
+    assert!(
+        matches!(date_dist, ColumnDistribution::NumericHistogram { non_null_count: 25, .. }),
+        "Expected temporal NumericHistogram for created_at, got {:?}",
+        date_dist
+    );
+
+    // 5. Single-column pruned SUMMARIZE
+    let col_src = ProfilerSource::Table {
+        label: "sales.status".to_string(),
+        from_expr: "\"memory\".\"sales\"".to_string(),
+        target_database: "memory".to_string(),
+        is_temporary: false,
+        single_column: Some("status".to_string()),
+    };
+    let single_stats = run_summarize_on_conn(&conn, &col_src, true).unwrap();
+    assert_eq!(single_stats.len(), 1);
+    assert_eq!(single_stats[0].name, "status");
+
+    // 6. Null bar visual helpers
+    let (bar0, col0) = format_null_bar(0.0, 6);
+    assert_eq!(bar0, "░░░░░░");
+    assert_eq!(col0, Color::Green);
+    let (bar50, col50) = format_null_bar(50.0, 6);
+    assert_eq!(bar50, "███░░░");
+    assert_eq!(col50, Color::LightRed);
+
+    // 7. In-memory Results fallback
+    let (mem_stats, mem_dists) = compute_in_memory_profile(
+        &["score".to_string(), "tier".to_string()],
+        &[
+            vec!["10".to_string(), "gold".to_string()],
+            vec!["20".to_string(), "gold".to_string()],
+            vec!["NULL".to_string(), "silver".to_string()],
+        ],
+    );
+    assert_eq!(mem_stats.len(), 2);
+    assert_eq!(mem_stats[0].col_type, "NUMERIC");
+    assert!((mem_stats[0].null_percentage - 33.33).abs() < 0.5);
+    assert!(mem_dists.contains_key("tier"));
+
+    // 8. Async ProfilerModalState lifecycle + Ratatui render + 'q' SUMMARIZE SQL handoff
+    let mut modal = ProfilerModalState::new();
+    modal.open_for_source(table_src, &conn);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while modal.is_loading() && std::time::Instant::now() < deadline {
+        modal.poll_background();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!modal.is_loading());
+    assert_eq!(modal.stats.len(), 3);
+
+    // Trigger Enter to load distribution for selected column (`amount`)
+    modal.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &conn);
+    let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while modal.is_loading() && std::time::Instant::now() < deadline2 {
+        modal.poll_background();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(modal.distributions.contains_key("amount"));
+
+    let backend = ratatui::backend::TestBackend::new(110, 32);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| modal.render(f)).unwrap();
+
+    // Press 'q' -> emits SUMMARIZE SQL and closes modal
+    match modal.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), &conn) {
+        ProfilerModalAction::InsertSummarizeSql(sql) => {
+            assert!(sql.starts_with("SUMMARIZE SELECT * FROM \"memory\".\"sales\""));
+            assert!(!modal.is_open);
+        }
+        _ => panic!("Expected InsertSummarizeSql action on 'q'"),
+    }
+}

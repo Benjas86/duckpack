@@ -2,6 +2,7 @@ pub(crate) mod attach;
 pub(crate) mod dialogs;
 pub(crate) mod export;
 pub(crate) mod input;
+pub(crate) mod profiler;
 pub(crate) mod project_modals;
 pub(crate) mod quack_auth;
 pub(crate) mod secrets;
@@ -23,6 +24,7 @@ pub(crate) use input::{
     delete_char_at_cursor, delete_char_before_cursor, insert_char_at_cursor,
     render_text_with_cursor,
 };
+pub(crate) use profiler::{ProfilerModalAction, ProfilerModalState, ProfilerSource};
 pub(crate) use project_modals::{InIdeDiffModalState, NewAssetModalState};
 #[allow(unused_imports)]
 pub(crate) use quack_auth::{QuackAuthModalState, QuackAuthTab};

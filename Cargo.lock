@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "duckpack"
-version = "0.3.7-dev12"
+version = "0.3.7-dev13"
 dependencies = [
  "anyhow",
  "arboard",

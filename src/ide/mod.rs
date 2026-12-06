@@ -32,9 +32,10 @@ pub(crate) use explorer::{
 pub(crate) use modals::{
     AddBucketModalState, AttachModalState, DatabasePickerModalState, ExitConfirmationModalState,
     ExportFormat, ExportModalState, ExportScope, InIdeDiffModalState, NewAssetModalState,
-    QuackAuthModalState, SecretModalState, TimeTravelModalState, build_copy_export_sql,
-    format_results_as_tsv, format_row_as_tsv, populate_secret_modal_for_edit, render_help_modal,
-    render_schema_visualizer_modal, write_current_page_export,
+    ProfilerModalAction, ProfilerModalState, ProfilerSource, QuackAuthModalState, SecretModalState,
+    TimeTravelModalState, build_copy_export_sql, format_results_as_tsv, format_row_as_tsv,
+    populate_secret_modal_for_edit, render_help_modal, render_schema_visualizer_modal,
+    write_current_page_export,
 };
 #[cfg(test)]
 pub(crate) use modals::{
@@ -961,6 +962,7 @@ pub fn run_ide_loop_with_deferred_workspace(
     let mut time_travel_modal = TimeTravelModalState::new();
     let mut quack_auth_modal = QuackAuthModalState::new();
     let mut export_modal = ExportModalState::new();
+    let mut profiler_modal = ProfilerModalState::new();
 
     let mut explorer_state = ListState::default();
     let mut explorer_horizontal_scroll: usize = 0;
@@ -1009,6 +1011,9 @@ pub fn run_ide_loop_with_deferred_workspace(
 
     loop {
         // 1. Poll active background query completion (non-blocking)
+        if profiler_modal.is_open {
+            profiler_modal.poll_background();
+        }
         if let Some(bg) = active_bg_query.as_mut() {
             match bg.rx.try_recv() {
                 Ok(outcome) => {
@@ -2150,6 +2155,8 @@ pub fn run_ide_loop_with_deferred_workspace(
                 quack_auth_modal.render(f);
             } else if export_modal.is_open {
                 export_modal.render(f);
+            } else if profiler_modal.is_open {
+                profiler_modal.render(f);
             }
 
             // Status Bar
@@ -2269,6 +2276,7 @@ pub fn run_ide_loop_with_deferred_workspace(
             || !sampling_value_keys.is_empty()
             || lint_dirty_since.is_some()
             || lint_in_flight_gen.is_some()
+            || profiler_modal.is_loading()
         {
             if event::poll(Duration::from_millis(80))? {
                 event::read()?
@@ -2899,7 +2907,25 @@ pub fn run_ide_loop_with_deferred_workspace(
                         }
                     } else if let Some(msg) = quack_auth_modal.handle_key(key, conn, project_dir) {
                         status_msg = msg;
-                        trigger_explorer_refresh = true;
+                        if !quack_auth_modal.is_open && explorer_mode == ExplorerMode::Project {
+                            trigger_explorer_refresh = true;
+                        }
+                    }
+                } else if profiler_modal.is_open {
+                    match profiler_modal.handle_key(key, conn) {
+                        ProfilerModalAction::InsertSummarizeSql(sql) => {
+                            let db = profiler_modal
+                                .source
+                                .as_ref()
+                                .and_then(|s| s.target_database().map(String::from));
+                            open_query_in_tabs(&mut tabs, &mut active_tab_index, sql, db);
+                            focus = FocusPane::Editor;
+                            status_msg = "Opened SUMMARIZE query in Editor.".to_string();
+                        }
+                        ProfilerModalAction::Closed => {
+                            status_msg = "Closed Column Profiler.".to_string();
+                        }
+                        ProfilerModalAction::None => {}
                     }
                 } else if export_modal.is_open {
                     if key.code == KeyCode::Char('v')
@@ -4381,6 +4407,143 @@ pub fn run_ide_loop_with_deferred_workspace(
                                         }
                                     }
                                 }
+                            } else if key.code == KeyCode::Char('i')
+                                || key.code == KeyCode::Char('I')
+                            {
+                                if explorer_mode != ExplorerMode::Database {
+                                    status_msg = "Switch to Database Catalog (F3) to profile tables or columns.".to_string();
+                                } else if active_bg_query.is_some() {
+                                    status_msg = "Query already running — press Esc to cancel first.".to_string();
+                                } else if let Some(selected) = explorer_state.selected() {
+                                    if selected < explorer_items.len() {
+                                        let build_from_expr =
+                                            |db: &str, schema: &str, tbl: &str, is_temp: bool| -> String {
+                                                if is_temp {
+                                                    crate::sql_utils::quote_ident(tbl)
+                                                } else if schema == "main" {
+                                                    format!(
+                                                        "{}.{}",
+                                                        crate::sql_utils::quote_ident(db),
+                                                        crate::sql_utils::quote_ident(tbl)
+                                                    )
+                                                } else {
+                                                    let qsch = schema
+                                                        .split('.')
+                                                        .map(crate::sql_utils::quote_ident)
+                                                        .collect::<Vec<_>>()
+                                                        .join(".");
+                                                    format!(
+                                                        "{}.{}.{}",
+                                                        crate::sql_utils::quote_ident(db),
+                                                        qsch,
+                                                        crate::sql_utils::quote_ident(tbl)
+                                                    )
+                                                }
+                                            };
+
+                                        match &explorer_items[selected].node_type {
+                                            NodeType::Table {
+                                                database,
+                                                schema,
+                                                is_temporary,
+                                            }
+                                            | NodeType::View {
+                                                database,
+                                                schema,
+                                                is_temporary,
+                                            } => {
+                                                let db_name = database
+                                                    .as_deref()
+                                                    .unwrap_or(&meta.active_database)
+                                                    .to_string();
+                                                let sch_name = schema.as_deref().unwrap_or("main");
+                                                let tbl_name = explorer_items[selected].name.clone();
+                                                let from_expr = build_from_expr(
+                                                    &db_name,
+                                                    sch_name,
+                                                    &tbl_name,
+                                                    *is_temporary,
+                                                );
+                                                let label = if *is_temporary {
+                                                    format!("temp.{}", tbl_name)
+                                                } else if sch_name == "main" {
+                                                    format!("{}.{}", db_name, tbl_name)
+                                                } else {
+                                                    format!("{}.{}.{}", db_name, sch_name, tbl_name)
+                                                };
+                                                profiler_modal.open_for_source(
+                                                    ProfilerSource::Table {
+                                                        label: label.clone(),
+                                                        from_expr,
+                                                        target_database: db_name,
+                                                        is_temporary: *is_temporary,
+                                                        single_column: None,
+                                                    },
+                                                    conn,
+                                                );
+                                                status_msg = format!("Profiling '{}'...", label);
+                                            }
+                                            NodeType::Column { .. } => {
+                                                let col_name = explorer_items[selected].name.clone();
+                                                let col_level = explorer_items[selected].level;
+                                                let parent_tbl = explorer_items[..selected]
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|n| {
+                                                        n.level < col_level
+                                                            && matches!(
+                                                                n.node_type,
+                                                                NodeType::Table { .. }
+                                                                    | NodeType::View { .. }
+                                                            )
+                                                    });
+                                                if let Some(pt) = parent_tbl {
+                                                    if let NodeType::Table {
+                                                        database,
+                                                        schema,
+                                                        is_temporary,
+                                                    }
+                                                    | NodeType::View {
+                                                        database,
+                                                        schema,
+                                                        is_temporary,
+                                                    } = &pt.node_type
+                                                    {
+                                                        let db_name = database
+                                                            .as_deref()
+                                                            .unwrap_or(&meta.active_database)
+                                                            .to_string();
+                                                        let sch_name =
+                                                            schema.as_deref().unwrap_or("main");
+                                                        let from_expr = build_from_expr(
+                                                            &db_name,
+                                                            sch_name,
+                                                            &pt.name,
+                                                            *is_temporary,
+                                                        );
+                                                        let label =
+                                                            format!("{}.{}", pt.name, col_name);
+                                                        profiler_modal.open_for_source(
+                                                            ProfilerSource::Table {
+                                                                label: label.clone(),
+                                                                from_expr,
+                                                                target_database: db_name,
+                                                                is_temporary: *is_temporary,
+                                                                single_column: Some(col_name),
+                                                            },
+                                                            conn,
+                                                        );
+                                                        status_msg =
+                                                            format!("Profiling column '{}'...", label);
+                                                    }
+                                                }
+                                            }
+                                            _ => {
+                                                status_msg = "Select a table, view, or column in Explorer to profile (i).".to_string();
+                                            }
+                                        }
+                                    }
+                                }
                             } else if key.code == KeyCode::Char('E') {
                                 trigger_expand_all = true;
                             } else if key.code == KeyCode::Char('c')
@@ -4665,6 +4828,59 @@ pub fn run_ide_loop_with_deferred_workspace(
                             {
                                 if active_tab.pagination_limit > 0 {
                                     trigger_pagination = Some(-1);
+                                }
+                            } else if key.code == KeyCode::Char('i')
+                                || key.code == KeyCode::Char('I')
+                            {
+                                let tab_label = active_tab
+                                    .active_file
+                                    .as_ref()
+                                    .and_then(|p| p.file_name())
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| format!("Tab {} Results", active_tab_index + 1));
+                                let wrappable_sql = active_tab
+                                    .base_query
+                                    .as_deref()
+                                    .map(|s| s.trim())
+                                    .filter(|s| {
+                                        if s.is_empty() || s.to_ascii_lowercase().contains("@remote") {
+                                            return false;
+                                        }
+                                        let low = s.to_ascii_lowercase();
+                                        low.starts_with("select")
+                                            || low.starts_with("with")
+                                            || low.starts_with("from")
+                                            || low.starts_with("values")
+                                    })
+                                    .map(|s| s.to_string());
+                                if let Some(base_sql) = wrappable_sql {
+                                    if active_bg_query.is_some() {
+                                        status_msg = "Query already running — press Esc to cancel first.".to_string();
+                                    } else {
+                                        let target_db = active_tab.target_database.clone();
+                                        profiler_modal.open_for_source(
+                                            ProfilerSource::Query {
+                                                label: tab_label.clone(),
+                                                base_sql,
+                                                target_database: target_db,
+                                            },
+                                            conn,
+                                        );
+                                        status_msg = format!("Profiling '{}'...", tab_label);
+                                    }
+                                } else if !active_tab.column_names.is_empty() {
+                                    profiler_modal.open_from_in_memory(
+                                        tab_label.clone(),
+                                        &active_tab.column_names,
+                                        &active_tab.query_results,
+                                    );
+                                    status_msg = format!(
+                                        "Profiled {} loaded rows in '{}'.",
+                                        active_tab.query_results.len(),
+                                        tab_label
+                                    );
+                                } else {
+                                    status_msg = "No query results to profile yet — run a query first (F5).".to_string();
                                 }
                             } else if key.code == KeyCode::Char('l')
                                 || key.code == KeyCode::Char('L')
@@ -4973,10 +5189,24 @@ pub fn run_ide_loop_with_deferred_workspace(
                 } else {
                     column_cache.clear();
                     column_value_cache.clear();
+                    let any_modal_open = quack_auth_modal.is_open
+                        || in_ide_diff_modal.is_open
+                        || attach_modal.is_open
+                        || secret_modal.is_open
+                        || add_bucket_modal.is_open
+                        || export_modal.is_open
+                        || profiler_modal.is_open
+                        || time_travel_modal.is_open
+                        || db_picker_modal.is_open;
+                    let overlay_results_rect = if any_modal_open {
+                        Rect::default()
+                    } else {
+                        current_results_rect
+                    };
                     let (loaded_meta, built_items) = run_with_loading_overlay(
                         terminal,
                         last_rendered_buf.clone(),
-                        current_results_rect,
+                        overlay_results_rect,
                         current_status_rect,
                         "Refreshing catalog",
                         None,
