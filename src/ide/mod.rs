@@ -741,6 +741,8 @@ pub fn run_ide_loop_with_deferred_workspace(
     let mut ws_functions_in_flight: bool = false;
     let mut duckdb_functions: Vec<FunctionMeta> = Vec::new();
     let mut intellisense = intellisense::IntellisenseState::new();
+    let mut column_value_cache = intellisense::ColumnValueCache::new();
+    let mut sampling_value_keys: HashSet<(String, String, String, String)> = HashSet::new();
     let mut refreshing_catalogs: HashSet<String> = HashSet::new();
     let mut ws_spinner_frame: usize = 0;
     let mut column_cache = ExplorerColumnCache::new();
@@ -1168,13 +1170,37 @@ pub fn run_ide_loop_with_deferred_workspace(
                     db_name,
                     terms,
                     columns,
+                    foreign_keys,
                 } => {
                     merge_dictionary_terms(&mut meta, terms);
                     merge_column_metadata(&mut meta, &db_name, columns);
+                    merge_foreign_keys(&mut meta, &db_name, foreign_keys);
                 }
                 execution::WorkspaceAttachEvent::FunctionsLoaded { functions } => {
                     duckdb_functions = functions;
                     ws_functions_in_flight = false;
+                }
+                execution::WorkspaceAttachEvent::ColumnValuesSampled { cache_key, values } => {
+                    sampling_value_keys.remove(&cache_key);
+                    column_value_cache.insert(cache_key, values);
+                    // Live-refresh open IntelliSense popup if the user is still inside IN (...)
+                    if focus == FocusPane::Editor && intellisense.is_open {
+                        let cursor = tabs[active_tab_index].textarea.cursor();
+                        let lines: Vec<String> = tabs[active_tab_index].textarea.lines().to_vec();
+                        let target_db = tabs[active_tab_index].target_database.clone();
+                        let _ = intellisense.update(
+                            &lines,
+                            cursor.0,
+                            cursor.1,
+                            &meta,
+                            &duckdb_functions,
+                            &target_db,
+                            &pending_attachments,
+                            &failed_attachments,
+                            &column_value_cache,
+                            true,
+                        );
+                    }
                 }
                 execution::WorkspaceAttachEvent::CatalogRefreshed { alias, db_info } => {
                     refreshing_catalogs.remove(&alias.to_ascii_lowercase());
@@ -1336,6 +1362,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                     rebuild_project_nodes(project_dir, &expanded_project_groups, &git_status);
             } else {
                 column_cache.clear();
+                column_value_cache.clear();
                 meta = load_explorer_metadata_with_options(conn, project_dir, is_quack, false, true);
                 sync_active_database_marker(&mut meta, &tabs[active_tab_index].target_database);
                 explorer_items = build_db_explorer_items(
@@ -2009,6 +2036,7 @@ pub fn run_ide_loop_with_deferred_workspace(
             || ws_snapshots_in_flight > 0
             || ws_functions_in_flight
             || !refreshing_catalogs.is_empty()
+            || !sampling_value_keys.is_empty()
         {
             if event::poll(Duration::from_millis(80))? {
                 event::read()?
@@ -3456,6 +3484,9 @@ pub fn run_ide_loop_with_deferred_workspace(
                                         column_cache.retain(|(db, _, _), _| {
                                             !db.eq_ignore_ascii_case(&alias)
                                         });
+                                        column_value_cache.retain(|(db, _, _, _), _| {
+                                            !db.eq_ignore_ascii_case(&alias)
+                                        });
                                         if ws_attach_worker.is_none() {
                                             if let Ok(w) = execution::WorkspaceAttachWorker::spawn(
                                                 conn,
@@ -3940,7 +3971,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                                 let lines: Vec<String> =
                                     tabs[active_tab_index].textarea.lines().to_vec();
                                 let target_db = tabs[active_tab_index].target_database.clone();
-                                intellisense.update(
+                                if let Some(req) = intellisense.update(
                                     &lines,
                                     cursor.0,
                                     cursor.1,
@@ -3949,8 +3980,28 @@ pub fn run_ide_loop_with_deferred_workspace(
                                     &target_db,
                                     &pending_attachments,
                                     &failed_attachments,
+                                    &column_value_cache,
                                     true,
-                                );
+                                ) {
+                                    let ck = (
+                                        req.database.to_ascii_lowercase(),
+                                        req.schema.to_ascii_lowercase(),
+                                        req.table.to_ascii_lowercase(),
+                                        req.column.to_ascii_lowercase(),
+                                    );
+                                    if sampling_value_keys.insert(ck) {
+                                        if let Some(worker) = ws_attach_worker.as_ref() {
+                                            let _ = worker.send(
+                                                execution::WorkspaceAttachCmd::SampleColumnValues {
+                                                    database: req.database,
+                                                    schema: req.schema,
+                                                    table: req.table,
+                                                    column: req.column,
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
                                 if !intellisense.is_open {
                                     status_msg = "No IntelliSense suggestions at cursor.".to_string();
                                 }
@@ -3991,7 +4042,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                                     let lines: Vec<String> =
                                         tabs[active_tab_index].textarea.lines().to_vec();
                                     let target_db = tabs[active_tab_index].target_database.clone();
-                                    intellisense.update(
+                                    if let Some(req) = intellisense.update(
                                         &lines,
                                         cursor.0,
                                         cursor.1,
@@ -4000,8 +4051,28 @@ pub fn run_ide_loop_with_deferred_workspace(
                                         &target_db,
                                         &pending_attachments,
                                         &failed_attachments,
+                                        &column_value_cache,
                                         false,
-                                    );
+                                    ) {
+                                        let ck = (
+                                            req.database.to_ascii_lowercase(),
+                                            req.schema.to_ascii_lowercase(),
+                                            req.table.to_ascii_lowercase(),
+                                            req.column.to_ascii_lowercase(),
+                                        );
+                                        if sampling_value_keys.insert(ck) {
+                                            if let Some(worker) = ws_attach_worker.as_ref() {
+                                                let _ = worker.send(
+                                                    execution::WorkspaceAttachCmd::SampleColumnValues {
+                                                        database: req.database,
+                                                        schema: req.schema,
+                                                        table: req.table,
+                                                        column: req.column,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
                                 } else {
                                     intellisense.close();
                                 }
@@ -4336,6 +4407,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                         rebuild_project_nodes(project_dir, &expanded_project_groups, &git_status);
                 } else {
                     column_cache.clear();
+                    column_value_cache.clear();
                     let (loaded_meta, built_items) = run_with_loading_overlay(
                         terminal,
                         last_rendered_buf.clone(),

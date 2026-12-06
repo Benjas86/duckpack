@@ -1098,6 +1098,13 @@ pub(crate) enum WorkspaceAttachCmd {
     },
     /// Background loader for live DuckDB & loaded-extension functions (`duckdb_functions()`).
     LoadFunctions,
+    /// Safe bounded 1-column distinct value sampler for `IN (...)` IntelliSense.
+    SampleColumnValues {
+        database: String,
+        schema: String,
+        table: String,
+        column: String,
+    },
 }
 
 /// Live progress event streamed back to the IDE event loop from the workspace attach worker.
@@ -1125,9 +1132,14 @@ pub(crate) enum WorkspaceAttachEvent {
         db_name: String,
         terms: Vec<String>,
         columns: Vec<crate::catalog::ColumnMeta>,
+        foreign_keys: Vec<crate::catalog::ForeignKeyMeta>,
     },
     FunctionsLoaded {
         functions: Vec<crate::catalog::FunctionMeta>,
+    },
+    ColumnValuesSampled {
+        cache_key: (String, String, String, String),
+        values: Vec<String>,
     },
     SnapshotsLoaded {
         alias: String,
@@ -1329,11 +1341,16 @@ impl WorkspaceAttachWorker {
                                                                     &db_name_for_cols,
                                                                     &db_type_for_cols,
                                                                 );
-                                                                if !terms.is_empty() || !columns.is_empty() {
+                                                                let foreign_keys = crate::catalog::load_database_foreign_keys(
+                                                                    &slot_conn,
+                                                                    &db_name_for_cols,
+                                                                );
+                                                                if !terms.is_empty() || !columns.is_empty() || !foreign_keys.is_empty() {
                                                                     let _ = ev_tx_slot.send(WorkspaceAttachEvent::ColumnsWarmed {
                                                                         db_name: db_name_for_cols,
                                                                         terms,
                                                                         columns,
+                                                                        foreign_keys,
                                                                     });
                                                                 }
                                                             }
@@ -1417,11 +1434,16 @@ impl WorkspaceAttachWorker {
                                                         &db_name_for_cols,
                                                         &db_type_for_cols,
                                                     );
-                                                    if !terms.is_empty() || !columns.is_empty() {
+                                                    let foreign_keys = crate::catalog::load_database_foreign_keys(
+                                                        &bg_conn,
+                                                        &db_name_for_cols,
+                                                    );
+                                                    if !terms.is_empty() || !columns.is_empty() || !foreign_keys.is_empty() {
                                                         let _ = ev_tx.send(WorkspaceAttachEvent::ColumnsWarmed {
                                                             db_name: db_name_for_cols,
                                                             terms,
                                                             columns,
+                                                            foreign_keys,
                                                         });
                                                     }
                                                 }
@@ -1516,11 +1538,16 @@ impl WorkspaceAttachWorker {
                                             &db_name_for_cols,
                                             &db_type_for_cols,
                                         );
-                                        if !terms.is_empty() || !columns.is_empty() {
+                                        let foreign_keys = crate::catalog::load_database_foreign_keys(
+                                            &bg_conn,
+                                            &db_name_for_cols,
+                                        );
+                                        if !terms.is_empty() || !columns.is_empty() || !foreign_keys.is_empty() {
                                             let _ = ev_tx.send(WorkspaceAttachEvent::ColumnsWarmed {
                                                 db_name: db_name_for_cols,
                                                 terms,
                                                 columns,
+                                                foreign_keys,
                                             });
                                         }
                                     }
@@ -1657,11 +1684,16 @@ impl WorkspaceAttachWorker {
                                                                 &db_name_for_cols,
                                                                 &db_type_for_cols,
                                                             );
-                                                            if !terms.is_empty() || !columns.is_empty() {
+                                                            let foreign_keys = crate::catalog::load_database_foreign_keys(
+                                                                &slot_conn,
+                                                                &db_name_for_cols,
+                                                            );
+                                                            if !terms.is_empty() || !columns.is_empty() || !foreign_keys.is_empty() {
                                                                 let _ = ev_tx_slot.send(WorkspaceAttachEvent::ColumnsWarmed {
                                                                     db_name: db_name_for_cols,
                                                                     terms,
                                                                     columns,
+                                                                    foreign_keys,
                                                                 });
                                                             }
                                                         }
@@ -1724,11 +1756,16 @@ impl WorkspaceAttachWorker {
                                         &db_name_for_cols,
                                         &db_type_for_cols,
                                     );
-                                    if !terms.is_empty() || !columns.is_empty() {
+                                    let foreign_keys = crate::catalog::load_database_foreign_keys(
+                                        &bg_conn,
+                                        &db_name_for_cols,
+                                    );
+                                    if !terms.is_empty() || !columns.is_empty() || !foreign_keys.is_empty() {
                                         let _ = ev_tx.send(WorkspaceAttachEvent::ColumnsWarmed {
                                             db_name: db_name_for_cols,
                                             terms,
                                             columns,
+                                            foreign_keys,
                                         });
                                     }
                                 }
@@ -1754,6 +1791,33 @@ impl WorkspaceAttachWorker {
                             let functions = crate::catalog::load_duckdb_functions(&bg_conn);
                             if ev_tx
                                 .send(WorkspaceAttachEvent::FunctionsLoaded { functions })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        WorkspaceAttachCmd::SampleColumnValues {
+                            database,
+                            schema,
+                            table,
+                            column,
+                        } => {
+                            let values = crate::catalog::sample_distinct_column_values(
+                                &bg_conn,
+                                &database,
+                                &schema,
+                                &table,
+                                &column,
+                                is_quack,
+                            );
+                            let cache_key = (
+                                database.to_ascii_lowercase(),
+                                schema.to_ascii_lowercase(),
+                                table.to_ascii_lowercase(),
+                                column.to_ascii_lowercase(),
+                            );
+                            if ev_tx
+                                .send(WorkspaceAttachEvent::ColumnValuesSampled { cache_key, values })
                                 .is_err()
                             {
                                 break;

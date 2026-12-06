@@ -241,6 +241,17 @@ pub struct FunctionMeta {
     pub description: String,
 }
 
+/// Structured foreign-key link for Smart `JOIN ... ON` IntelliSense.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignKeyMeta {
+    pub database: String,
+    pub schema: String,
+    pub from_table: String,
+    pub from_column: String,
+    pub to_table: String,
+    pub to_column: String,
+}
+
 /// Metadata holding all discoverable entities in the database and project.
 #[derive(Clone, Debug)]
 pub struct ExplorerMetadata {
@@ -257,6 +268,7 @@ pub struct ExplorerMetadata {
     pub queries: Vec<String>,
     pub dictionary: Vec<String>,
     pub columns: Vec<ColumnMeta>,
+    pub foreign_keys: Vec<ForeignKeyMeta>,
     pub secrets: Vec<(String, String)>,
     pub cloud_buckets: Vec<String>,
 }
@@ -1440,6 +1452,12 @@ pub fn load_explorer_metadata_with_options(
     }
     queries.sort();
 
+    let foreign_keys = if include_columns {
+        load_all_foreign_keys(conn)
+    } else {
+        Vec::new()
+    };
+
     let (secrets, cloud_buckets) = load_secrets_and_buckets(conn);
 
     ExplorerMetadata {
@@ -1456,6 +1474,7 @@ pub fn load_explorer_metadata_with_options(
         queries,
         dictionary,
         columns,
+        foreign_keys,
         secrets,
         cloud_buckets,
     }
@@ -1812,6 +1831,190 @@ pub fn merge_column_metadata(meta: &mut ExplorerMetadata, db_name: &str, columns
     meta.columns
         .retain(|c| !c.database.eq_ignore_ascii_case(db_name));
     meta.columns.extend(columns);
+}
+
+fn parse_fk_constraint_text(
+    database: &str,
+    schema: &str,
+    from_table: &str,
+    constraint_text: &str,
+) -> Vec<ForeignKeyMeta> {
+    let mut out = Vec::new();
+    let up = constraint_text.to_ascii_uppercase();
+    let Some(fk_idx) = up.find("FOREIGN KEY") else {
+        return out;
+    };
+    let rest = &constraint_text[fk_idx + "FOREIGN KEY".len()..];
+    let Some(open1) = rest.find('(') else {
+        return out;
+    };
+    let Some(close1) = rest[open1 + 1..].find(')') else {
+        return out;
+    };
+    let from_cols: Vec<String> = rest[open1 + 1..open1 + 1 + close1]
+        .split(',')
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let after_cols = &rest[open1 + 1 + close1 + 1..];
+    let after_up = after_cols.to_ascii_uppercase();
+    let Some(ref_idx) = after_up.find("REFERENCES") else {
+        return out;
+    };
+    let ref_rest = after_cols[ref_idx + "REFERENCES".len()..].trim();
+    let Some(open2) = ref_rest.find('(') else {
+        return out;
+    };
+    let Some(close2) = ref_rest[open2 + 1..].find(')') else {
+        return out;
+    };
+    let raw_target = ref_rest[..open2].trim();
+    let to_table = raw_target
+        .rsplit('.')
+        .next()
+        .unwrap_or(raw_target)
+        .trim()
+        .trim_matches('"')
+        .to_string();
+    let to_cols: Vec<String> = ref_rest[open2 + 1..open2 + 1 + close2]
+        .split(',')
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    for (fc, tc) in from_cols.into_iter().zip(to_cols.into_iter()) {
+        out.push(ForeignKeyMeta {
+            database: database.to_string(),
+            schema: schema.to_string(),
+            from_table: from_table.to_string(),
+            from_column: fc,
+            to_table: to_table.clone(),
+            to_column: tc,
+        });
+    }
+    out
+}
+
+/// Loads declared FOREIGN KEY constraints across all currently attached catalogs.
+pub fn load_all_foreign_keys(conn: &Connection) -> Vec<ForeignKeyMeta> {
+    let mut fks = Vec::new();
+    let sql = "SELECT database_name, schema_name, table_name, constraint_text \
+               FROM duckdb_constraints() WHERE constraint_type = 'FOREIGN KEY'";
+    if let Ok(mut stmt) = conn.prepare(sql) {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(row)) = rows.next() {
+                if let (Ok(db), Ok(sch), Ok(tbl), Ok(txt)) = (
+                    row.get::<_, String>(0),
+                    row.get::<_, String>(1),
+                    row.get::<_, String>(2),
+                    row.get::<_, String>(3),
+                ) {
+                    fks.extend(parse_fk_constraint_text(&db, &sch, &tbl, &txt));
+                }
+            }
+        }
+    }
+    fks
+}
+
+/// Scoped per-database FOREIGN KEY loader (`WHERE database_name = '<db_name>'`).
+pub fn load_database_foreign_keys(conn: &Connection, db_name: &str) -> Vec<ForeignKeyMeta> {
+    let mut fks = Vec::new();
+    let sql = format!(
+        "SELECT database_name, schema_name, table_name, constraint_text \
+         FROM duckdb_constraints() WHERE constraint_type = 'FOREIGN KEY' AND database_name = '{}'",
+        db_name.replace('\'', "''")
+    );
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(row)) = rows.next() {
+                if let (Ok(db), Ok(sch), Ok(tbl), Ok(txt)) = (
+                    row.get::<_, String>(0),
+                    row.get::<_, String>(1),
+                    row.get::<_, String>(2),
+                    row.get::<_, String>(3),
+                ) {
+                    fks.extend(parse_fk_constraint_text(&db, &sch, &tbl, &txt));
+                }
+            }
+        }
+    }
+    fks
+}
+
+/// Replaces cached `ForeignKeyMeta` entries for `db_name` (O(1) catalog scope).
+pub fn merge_foreign_keys(meta: &mut ExplorerMetadata, db_name: &str, fks: Vec<ForeignKeyMeta>) {
+    meta.foreign_keys
+        .retain(|fk| !fk.database.eq_ignore_ascii_case(db_name));
+    meta.foreign_keys.extend(fks);
+}
+
+/// Safe bounded 1-column distinct value sampler for `IN (...)` IntelliSense.
+/// Reads at most 10,000 rows of a single column (enabling Parquet column pruning & row-group
+/// short-circuiting on huge S3/DuckLake tables) and returns up to 25 distinct non-NULL values.
+pub fn sample_distinct_column_values(
+    conn: &Connection,
+    db: &str,
+    schema: &str,
+    table: &str,
+    column: &str,
+    is_quack: bool,
+) -> Vec<String> {
+    let q_db = quote_qualified_identifier(db);
+    let q_schema = quote_qualified_identifier(schema);
+    let q_table = format!("\"{}\"", table.replace('"', "\"\""));
+    let q_col = format!("\"{}\"", column.replace('"', "\"\""));
+
+    let target_ref = if db.eq_ignore_ascii_case("temp") {
+        q_table.clone()
+    } else if schema == "main" {
+        format!("{}.{}", q_db, q_table)
+    } else {
+        format!("{}.{}.{}", q_db, q_schema, q_table)
+    };
+
+    let inner_sql = format!(
+        "SELECT DISTINCT CAST({c} AS VARCHAR) AS val \
+         FROM (SELECT {c} FROM {t} LIMIT 10000) _dp_val_sample \
+         WHERE {c} IS NOT NULL \
+         ORDER BY 1 \
+         LIMIT 25",
+        c = q_col,
+        t = target_ref,
+    );
+
+    let final_sql = if is_quack && db.eq_ignore_ascii_case("target_db") {
+        let remote_tbl = if schema == "main" {
+            q_table
+        } else {
+            format!("{}.{}", q_schema, q_table)
+        };
+        let remote_inner = format!(
+            "SELECT DISTINCT CAST({c} AS VARCHAR) AS val \
+             FROM (SELECT {c} FROM {t} LIMIT 10000) _dp_val_sample \
+             WHERE {c} IS NOT NULL \
+             ORDER BY 1 \
+             LIMIT 25",
+            c = q_col,
+            t = remote_tbl,
+        );
+        wrap_quack_alias_query("target_db", &remote_inner)
+    } else {
+        inner_sql
+    };
+
+    let mut vals = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(&final_sql) {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(row)) = rows.next() {
+                if let Ok(v) = row.get::<_, String>(0) {
+                    vals.push(v);
+                }
+            }
+        }
+    }
+    vals
 }
 
 /// Merges an incrementally loaded `DatabaseInfo` into an existing `ExplorerMetadata` in O(N) memory,

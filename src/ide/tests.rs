@@ -1374,6 +1374,7 @@ fn test_explorer_nodes_secrets_and_cloud_buckets() {
         queries: vec![],
         dictionary: vec![],
         columns: vec![],
+        foreign_keys: vec![],
         secrets: vec![("my_s3_secret".to_string(), "s3".to_string())],
         cloud_buckets: vec!["s3://analytics-lake".to_string()],
     };
@@ -2146,6 +2147,7 @@ fn test_ducklake_snapshots_explorer_and_time_travel_modal() {
         queries: vec![],
         dictionary: vec![],
         columns: vec![],
+        foreign_keys: vec![],
         secrets: vec![],
         cloud_buckets: vec![],
     };
@@ -3305,14 +3307,27 @@ lazy_by_default = false
 #[test]
 fn test_sql_intellisense_context_aliases_ctes_functions_and_popup_render() {
     use crate::ide::intellisense::{
-        CompletionKind, IntellisenseState, cursor_in_string_or_comment, render_intellisense_popup,
+        ColumnValueCache, CompletionKind, IntellisenseState, cursor_in_string_or_comment,
+        render_intellisense_popup,
     };
 
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
         "CREATE SCHEMA mart;
-         CREATE TABLE orders (order_id BIGINT, customer_id INT, total_amount DOUBLE);
-         CREATE TABLE mart.daily_rev (rev_date DATE, net_revenue DOUBLE);",
+         CREATE TABLE customers (id INT PRIMARY KEY, tier VARCHAR);
+         CREATE TABLE orders (
+             order_id BIGINT PRIMARY KEY,
+             customer_id INT REFERENCES customers(id),
+             status VARCHAR,
+             total_amount DOUBLE
+         );
+         CREATE TABLE shipments (shipment_id BIGINT, order_id BIGINT, carrier VARCHAR);
+         CREATE TABLE mart.daily_rev (rev_date DATE, net_revenue DOUBLE);
+         INSERT INTO customers VALUES (1, 'gold'), (2, 'silver');
+         INSERT INTO orders VALUES
+             (101, 1, 'pending', 49.99),
+             (102, 1, 'shipped', 120.00),
+             (103, 2, 'cancelled', 15.00);",
     )
     .unwrap();
     let temp_dir = std::env::temp_dir().join(format!(
@@ -3330,6 +3345,15 @@ fn test_sql_intellisense_context_aliases_ctes_functions_and_popup_render() {
         funcs.iter().any(|f| f.name.eq_ignore_ascii_case("strftime")),
         "Live duckdb_functions() loader must discover built-in functions like strftime"
     );
+    assert!(
+        meta.foreign_keys.iter().any(|fk| {
+            fk.from_table == "orders"
+                && fk.from_column == "customer_id"
+                && fk.to_table == "customers"
+                && fk.to_column == "id"
+        }),
+        "Foreign key metadata should be loaded from duckdb_constraints()"
+    );
 
     let lazy_pending = vec![PendingWorkspaceNode {
         entry: crate::workspace::WorkspaceAttachment {
@@ -3340,7 +3364,7 @@ fn test_sql_intellisense_context_aliases_ctes_functions_and_popup_render() {
         },
         state: PendingAttachState::Lazy,
     }];
-
+    let mut value_cache = ColumnValueCache::new();
     let mut is = IntellisenseState::new();
 
     // 1. Table alias resolution even when cursor is in SELECT ABOVE the FROM clause!
@@ -3348,7 +3372,7 @@ fn test_sql_intellisense_context_aliases_ctes_functions_and_popup_render() {
         "SELECT o.tot".to_string(),
         "FROM orders o".to_string(),
     ];
-    is.update(&lines_alias, 0, 12, &meta, &funcs, "memory", &lazy_pending, &[], false);
+    is.update(&lines_alias, 0, 12, &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
     assert!(is.is_open);
     assert_eq!(is.replace_len, 3);
     assert_eq!(is.items[0].label, "total_amount");
@@ -3360,7 +3384,7 @@ fn test_sql_intellisense_context_aliases_ctes_functions_and_popup_render() {
         "WITH recent_orders AS (SELECT order_id, total_amount AS amt FROM orders)".to_string(),
         "SELECT * FROM rec".to_string(),
     ];
-    is.update(&lines_cte, 1, 17, &meta, &funcs, "memory", &lazy_pending, &[], false);
+    is.update(&lines_cte, 1, 17, &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
     assert!(is.is_open);
     assert_eq!(is.items[0].label, "recent_orders");
     assert_eq!(is.items[0].kind, CompletionKind::Cte);
@@ -3370,31 +3394,31 @@ fn test_sql_intellisense_context_aliases_ctes_functions_and_popup_render() {
         "WITH recent_orders AS (SELECT order_id, total_amount AS amt FROM orders)".to_string(),
         "SELECT r.a FROM recent_orders r".to_string(),
     ];
-    is.update(&lines_cte_dot, 1, 10, &meta, &funcs, "memory", &lazy_pending, &[], false);
+    is.update(&lines_cte_dot, 1, 10, &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
     assert!(is.is_open);
     assert!(is.items.iter().any(|it| it.label == "amt" && it.kind == CompletionKind::Column));
 
     // 4. Multi-part dot chain (`memory.mart.` -> `daily_rev`)
     let lines_dot_chain = vec!["SELECT * FROM memory.mart.".to_string()];
-    is.update(&lines_dot_chain, 0, 26, &meta, &funcs, "memory", &lazy_pending, &[], false);
+    is.update(&lines_dot_chain, 0, 26, &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
     assert!(is.is_open);
     assert!(is.items.iter().any(|it| it.label == "daily_rev" && it.kind == CompletionKind::Table));
 
     // 5. Lazy catalog dot hint (`archive_lake.` shows non-insertable hint, never blocks!)
     let lines_lazy = vec!["SELECT * FROM archive_lake.".to_string()];
-    is.update(&lines_lazy, 0, 27, &meta, &funcs, "memory", &lazy_pending, &[], false);
+    is.update(&lines_lazy, 0, 27, &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
     assert!(is.is_open);
     assert!(is.items[0].is_hint && is.items[0].label.contains("lazy"));
 
     // 6. Suppresses auto-trigger inside strings & comments (manual Ctrl+Space still works)
     let lines_str = vec!["SELECT 'orders.'".to_string()];
     assert!(cursor_in_string_or_comment(&lines_str, 0, 15));
-    is.update(&lines_str, 0, 15, &meta, &funcs, "memory", &lazy_pending, &[], false);
+    is.update(&lines_str, 0, 15, &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
     assert!(!is.is_open, "Auto-trigger must stay silent inside string literals");
 
     let lines_comment = vec!["-- SELECT ord".to_string()];
     assert!(cursor_in_string_or_comment(&lines_comment, 0, 13));
-    is.update(&lines_comment, 0, 13, &meta, &funcs, "memory", &lazy_pending, &[], false);
+    is.update(&lines_comment, 0, 13, &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
     assert!(!is.is_open, "Auto-trigger must stay silent inside SQL comments");
 
     // 7. Function acceptance inserts `strftime()` and places cursor inside parentheses `strftime(|)`
@@ -3402,7 +3426,7 @@ fn test_sql_intellisense_context_aliases_ctes_functions_and_popup_render() {
     tab.textarea.insert_str("SELECT strft");
     let lines_fn: Vec<String> = tab.textarea.lines().to_vec();
     let cur = tab.textarea.cursor();
-    is.update(&lines_fn, cur.0, cur.1, &meta, &funcs, "memory", &lazy_pending, &[], false);
+    is.update(&lines_fn, cur.0, cur.1, &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
     assert!(is.is_open);
     let strf_idx = is
         .items
@@ -3418,8 +3442,79 @@ fn test_sql_intellisense_context_aliases_ctes_functions_and_popup_render() {
         "Cursor should be positioned inside function parentheses"
     );
 
-    // 8. Popup renderer works cleanly both below cursor and flipped above near bottom of Editor
-    is.update(&lines_alias, 0, 12, &meta, &funcs, "memory", &lazy_pending, &[], false);
+    // 8. Smart `JOIN ... ON ` suggestions: Tier 1 declared FK (`o.customer_id = c.id`) & Tier 2 shared key (`o.order_id = s.order_id`)
+    let lines_join_fk = vec!["SELECT * FROM orders o JOIN customers c ON ".to_string()];
+    is.update(&lines_join_fk, 0, lines_join_fk[0].len(), &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    assert!(is.is_open, "JOIN ... ON should auto-trigger IntelliSense");
+    assert_eq!(is.items[0].kind, CompletionKind::JoinCondition);
+    assert_eq!(is.items[0].label, "o.customer_id = c.id");
+    assert_eq!(is.items[0].detail, "FK join");
+
+    let lines_join_shared = vec!["SELECT * FROM orders o JOIN shipments s ON ".to_string()];
+    is.update(&lines_join_shared, 0, lines_join_shared[0].len(), &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    assert!(is.is_open);
+    assert_eq!(is.items[0].label, "o.order_id = s.order_id");
+    assert_eq!(is.items[0].detail, "matching key");
+
+    // 9. Async bounded `IN (...)` value suggestions: cache miss emits sample request, cache hit quotes & excludes used!
+    let lines_in = vec!["SELECT * FROM orders o WHERE o.status IN (".to_string()];
+    let req = is.update(
+        &lines_in,
+        0,
+        lines_in[0].len(),
+        &meta,
+        &funcs,
+        "memory",
+        &lazy_pending,
+        &[],
+        &value_cache,
+        false,
+    );
+    let req = req.expect("Cache miss inside IN (...) must emit a ValueSampleRequest");
+    assert_eq!(req.table, "orders");
+    assert_eq!(req.column, "status");
+    assert!(is.is_open && is.items[0].is_hint, "Should show non-blocking sampling hint while loading");
+
+    let sampled = sample_distinct_column_values(&conn, &req.database, &req.schema, &req.table, &req.column, false);
+    assert_eq!(sampled, vec!["cancelled", "pending", "shipped"]);
+    value_cache.insert(
+        ("memory".to_string(), "main".to_string(), "orders".to_string(), "status".to_string()),
+        sampled,
+    );
+
+    // After cache populated + `'pending', ` already entered -> suggests remaining quoted values only!
+    let lines_in_2 = vec!["SELECT * FROM orders o WHERE o.status IN ('pending', ".to_string()];
+    let req2 = is.update(
+        &lines_in_2,
+        0,
+        lines_in_2[0].len(),
+        &meta,
+        &funcs,
+        "memory",
+        &lazy_pending,
+        &[],
+        &value_cache,
+        false,
+    );
+    assert!(req2.is_none(), "Cache hit should not trigger another DB sample");
+    assert!(is.is_open);
+    let labels: Vec<&str> = is.items.iter().map(|it| it.label.as_str()).collect();
+    assert_eq!(labels, vec!["'cancelled'", "'shipped'"]);
+
+    // Numeric column (`customer_id`) stays unquoted!
+    let num_vals = sample_distinct_column_values(&conn, "memory", "main", "orders", "customer_id", false);
+    assert_eq!(num_vals, vec!["1", "2"]);
+    value_cache.insert(
+        ("memory".to_string(), "main".to_string(), "orders".to_string(), "customer_id".to_string()),
+        num_vals,
+    );
+    let lines_in_num = vec!["SELECT * FROM orders o WHERE o.customer_id IN (".to_string()];
+    is.update(&lines_in_num, 0, lines_in_num[0].len(), &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    let num_labels: Vec<&str> = is.items.iter().map(|it| it.label.as_str()).collect();
+    assert_eq!(num_labels, vec!["1", "2"]);
+
+    // 10. Popup renderer works cleanly both below cursor and flipped above near bottom of Editor
+    is.update(&lines_alias, 0, 12, &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
     assert!(is.is_open);
     let backend = ratatui::backend::TestBackend::new(100, 30);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();

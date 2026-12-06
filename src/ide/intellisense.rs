@@ -10,7 +10,21 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+/// Session cache of sampled distinct column values for `IN (...)` IntelliSense,
+/// keyed by lowercase `(database, schema, table, column)`.
+pub(crate) type ColumnValueCache = HashMap<(String, String, String, String), Vec<String>>;
+
+/// Request emitted by `IntellisenseState::update` when the cursor enters an `IN (...)`
+/// clause for a column whose distinct values are not cached yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ValueSampleRequest {
+    pub(crate) database: String,
+    pub(crate) schema: String,
+    pub(crate) table: String,
+    pub(crate) column: String,
+}
 
 /// Semantic category for each IntelliSense suggestion row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +42,8 @@ pub(crate) enum CompletionKind {
     Keyword,
     DataType,
     Snippet,
+    JoinCondition,
+    Value,
     Hint,
 }
 
@@ -47,6 +63,8 @@ impl CompletionKind {
             CompletionKind::Keyword => ("KW", Color::Magenta),
             CompletionKind::DataType => ("TY", Color::LightGreen),
             CompletionKind::Snippet => ("⚡", Color::Cyan),
+            CompletionKind::JoinCondition => ("🔗", Color::LightGreen),
+            CompletionKind::Value => ("VL", Color::LightYellow),
             CompletionKind::Hint => ("ℹ️", Color::DarkGray),
         }
     }
@@ -156,6 +174,8 @@ impl IntellisenseState {
     }
 
     /// Refreshes IntelliSense candidates for the current editor lines & cursor position.
+    /// Returns `Some(ValueSampleRequest)` when the cursor is inside an `IN (...)` list for a column
+    /// whose distinct values are not yet in `value_cache` (so the caller can sample them asynchronously).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn update(
         &mut self,
@@ -167,22 +187,109 @@ impl IntellisenseState {
         target_db: &str,
         pending_attachments: &[PendingWorkspaceNode],
         failed_attachments: &[FailedAttachment],
+        value_cache: &ColumnValueCache,
         manual_trigger: bool,
-    ) {
+    ) -> Option<ValueSampleRequest> {
         if !manual_trigger && !self.auto_enabled {
             self.close();
-            return;
+            return None;
         }
         if cursor_row >= lines.len() {
             self.close();
-            return;
+            return None;
+        }
+
+        let (statement, rel_cursor) = isolate_statement_around_cursor(lines, cursor_row, cursor_col);
+        let before_cursor = &statement[..rel_cursor];
+
+        // 1. Check `IN (...)` distinct-value completion BEFORE string-literal suppression
+        // so typing `WHERE status IN ('pe` still filters & suggests quoted values!
+        if let Some(in_ctx) = detect_in_clause_target(before_cursor) {
+            let table_refs = extract_table_refs(&statement);
+            if let Some(col_meta) = resolve_in_clause_column(&in_ctx, &table_refs, meta, target_db) {
+                let cache_key = (
+                    col_meta.database.to_ascii_lowercase(),
+                    col_meta.schema.to_ascii_lowercase(),
+                    col_meta.table.to_ascii_lowercase(),
+                    col_meta.name.to_ascii_lowercase(),
+                );
+                if let Some(cached_vals) = value_cache.get(&cache_key) {
+                    let mut val_items = Vec::new();
+                    for v in cached_vals {
+                        if in_ctx
+                            .already_used
+                            .iter()
+                            .any(|u| u.eq_ignore_ascii_case(v))
+                        {
+                            continue;
+                        }
+                        if let Some(ms) = fuzzy_match_score(v, &in_ctx.filter_text) {
+                            let literal = format_sql_value_literal(v, &col_meta.data_type);
+                            val_items.push(CompletionItem {
+                                label: literal.clone(),
+                                insert_text: literal.clone(),
+                                cursor_back: 0,
+                                kind: CompletionKind::Value,
+                                detail: format!("{} [{}]", col_meta.data_type, col_meta.name),
+                                footer: format!(
+                                    "Sampled value from {}.{}.{} (10k-row sample)",
+                                    col_meta.database, col_meta.table, col_meta.name
+                                ),
+                                score: ms,
+                                is_hint: false,
+                            });
+                        }
+                    }
+                    val_items.sort_by(|a, b| a.score.cmp(&b.score).then_with(|| a.label.cmp(&b.label)));
+                    if val_items.is_empty() {
+                        self.close();
+                    } else {
+                        self.items = val_items;
+                        self.replace_len = in_ctx.replace_len;
+                        self.selected_index = 0;
+                        self.scroll_offset = 0;
+                        self.user_navigated = false;
+                        self.is_open = true;
+                    }
+                    return None;
+                } else {
+                    // Cache miss: show immediate non-blocking hint & request background 10k sample
+                    self.items = vec![CompletionItem {
+                        label: format!("⏳ Sampling '{}' values...", col_meta.name),
+                        insert_text: String::new(),
+                        cursor_back: 0,
+                        kind: CompletionKind::Hint,
+                        detail: "10k sample".to_string(),
+                        footer: format!(
+                            "Sampling up to 25 distinct values from {}.{}.{} (LIMIT 10,000)...",
+                            col_meta.database, col_meta.table, col_meta.name
+                        ),
+                        score: 0,
+                        is_hint: true,
+                    }];
+                    self.replace_len = in_ctx.replace_len;
+                    self.selected_index = 0;
+                    self.scroll_offset = 0;
+                    self.user_navigated = false;
+                    self.is_open = true;
+                    return Some(ValueSampleRequest {
+                        database: col_meta.database.clone(),
+                        schema: col_meta.schema.clone(),
+                        table: col_meta.table.clone(),
+                        column: col_meta.name.clone(),
+                    });
+                }
+            }
         }
 
         // Suppress auto-trigger inside string literals or SQL comments
         if !manual_trigger && cursor_in_string_or_comment(lines, cursor_row, cursor_col) {
             self.close();
-            return;
+            return None;
         }
+
+        // 2. Check Smart `JOIN ... ON ` condition suggestions (auto-triggers right after `ON `!)
+        let join_on_ctx = detect_join_on_context(before_cursor);
 
         let line = &lines[cursor_row];
         let prefix: String = line.chars().take(cursor_col).collect();
@@ -196,10 +303,10 @@ impl IntellisenseState {
             .unwrap_or(0);
 
         if !manual_trigger {
-            // Auto-trigger on '.' (even with 0 chars after dot) OR 2+ identifier chars
-            if !has_dot && leaf_len < 2 {
+            // Auto-trigger on `JOIN ... ON `, on '.' (dot), OR on 2+ identifier chars
+            if join_on_ctx.is_none() && !has_dot && leaf_len < 2 {
                 self.close();
-                return;
+                return None;
             }
         }
 
@@ -217,7 +324,7 @@ impl IntellisenseState {
 
         if items.is_empty() {
             self.close();
-            return;
+            return None;
         }
 
         self.items = items;
@@ -226,6 +333,7 @@ impl IntellisenseState {
         self.scroll_offset = 0;
         self.user_navigated = false;
         self.is_open = true;
+        None
     }
 }
 
@@ -1072,6 +1180,599 @@ fn quote_if_needed(ident: &str) -> String {
     }
 }
 
+/// Parsed context when the cursor is inside `[col] [NOT] IN (...)`.
+#[derive(Clone, Debug)]
+struct InClauseContext {
+    qualifier: Option<String>,
+    column: String,
+    filter_text: String,
+    replace_len: usize,
+    already_used: Vec<String>,
+}
+
+/// Detects whether `before_cursor` ends inside an unclosed `[col] [NOT] IN (...)` list.
+fn detect_in_clause_target(before_cursor: &str) -> Option<InClauseContext> {
+    let bytes = before_cursor.as_bytes();
+    let mut in_single = false;
+
+    // Forward scan to accurately track quotes & stack of unclosed '(' positions
+    let mut paren_stack: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+        } else if in_block_comment {
+            if b == b'*' && next == Some(b'/') {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                if next == Some(b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if b == b'-' && next == Some(b'-') {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        } else if b == b'/' && next == Some(b'*') {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'(' {
+            paren_stack.push(i);
+        } else if b == b')' {
+            paren_stack.pop();
+        }
+        i += 1;
+    }
+    if in_line_comment || in_block_comment {
+        return None;
+    }
+    let open_pos = paren_stack.last().copied()?;
+
+    // Check that tokens immediately before `(` end with `<col> [NOT] IN`
+    let before_paren = &before_cursor[..open_pos];
+    let tokens = tokenize_sql_light(before_paren);
+    if tokens.len() < 2 {
+        return None;
+    }
+    let mut idx = tokens.len() - 1;
+    if !tokens[idx].eq_ignore_ascii_case("IN") {
+        return None;
+    }
+    if idx == 0 {
+        return None;
+    }
+    idx -= 1;
+    if tokens[idx].eq_ignore_ascii_case("NOT") {
+        if idx == 0 {
+            return None;
+        }
+        idx -= 1;
+    }
+    if !is_ident_token(&tokens[idx]) || is_non_alias_keyword(&tokens[idx]) {
+        return None;
+    }
+    let column = unquote_ident(&tokens[idx]);
+    let qualifier = if idx >= 2 && tokens[idx - 1] == "." && is_ident_token(&tokens[idx - 2]) {
+        Some(unquote_ident(&tokens[idx - 2]))
+    } else {
+        None
+    };
+
+    // Parse items already typed inside `IN (...` up to cursor
+    let inside = &before_cursor[open_pos + 1..];
+    // Don't mistake a subquery `IN (SELECT ...)` for a value list
+    if inside.trim_start().to_ascii_uppercase().starts_with("SELECT") {
+        return None;
+    }
+
+    let mut segments: Vec<&str> = Vec::new();
+    let mut seg_start = 0usize;
+    let mut q_single = false;
+    let ib = inside.as_bytes();
+    let mut j = 0usize;
+    while j < ib.len() {
+        if q_single {
+            if ib[j] == b'\'' {
+                if ib.get(j + 1) == Some(&b'\'') {
+                    j += 2;
+                    continue;
+                }
+                q_single = false;
+            }
+        } else if ib[j] == b'\'' {
+            q_single = true;
+        } else if ib[j] == b',' {
+            segments.push(&inside[seg_start..j]);
+            seg_start = j + 1;
+        }
+        j += 1;
+    }
+    let trailing_raw = &inside[seg_start..];
+    let already_used: Vec<String> = segments
+        .into_iter()
+        .map(|s| s.trim().trim_matches('\'').replace("''", "'"))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let trimmed_trailing = trailing_raw.trim_start();
+    let replace_len = trimmed_trailing.chars().count();
+    let filter_text = trimmed_trailing.trim_matches('\'').replace("''", "'");
+
+    Some(InClauseContext {
+        qualifier,
+        column,
+        filter_text,
+        replace_len,
+        already_used,
+    })
+}
+
+fn resolve_in_clause_column<'a>(
+    ctx: &InClauseContext,
+    table_refs: &[TableRef],
+    meta: &'a ExplorerMetadata,
+    target_db: &str,
+) -> Option<&'a ColumnMeta> {
+    if let Some(ref qual) = ctx.qualifier {
+        if let Some(tref) = table_refs.iter().find(|r| {
+            r.alias
+                .as_deref()
+                .map(|a| a.eq_ignore_ascii_case(qual))
+                .unwrap_or(false)
+                || r.table.eq_ignore_ascii_case(qual)
+        }) {
+            if let Some(col) = columns_for_table_ref(tref, meta, target_db)
+                .into_iter()
+                .find(|c| c.name.eq_ignore_ascii_case(&ctx.column))
+            {
+                return Some(col);
+            }
+        }
+        return meta
+            .columns
+            .iter()
+            .find(|c| c.table.eq_ignore_ascii_case(qual) && c.name.eq_ignore_ascii_case(&ctx.column));
+    }
+
+    // Unqualified column: search tables referenced in the active statement first
+    for tref in table_refs {
+        if let Some(col) = columns_for_table_ref(tref, meta, target_db)
+            .into_iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&ctx.column))
+        {
+            return Some(col);
+        }
+    }
+    None
+}
+
+/// Formats a sampled string value as a SQL literal based on column data type (quoting strings/dates/UUIDs,
+/// leaving numeric and boolean values unquoted).
+pub(crate) fn format_sql_value_literal(value: &str, data_type: &str) -> String {
+    let up = data_type.trim().to_ascii_uppercase();
+    let base = up
+        .split(|c: char| c == '(' || c == '[' || c.is_whitespace())
+        .next()
+        .unwrap_or(&up);
+    let is_unquoted = matches!(
+        base,
+        "TINYINT"
+            | "INT1"
+            | "SMALLINT"
+            | "INT2"
+            | "INTEGER"
+            | "INT"
+            | "INT4"
+            | "BIGINT"
+            | "INT8"
+            | "HUGEINT"
+            | "UTINYINT"
+            | "USMALLINT"
+            | "UINTEGER"
+            | "UBIGINT"
+            | "UHUGEINT"
+            | "FLOAT"
+            | "FLOAT4"
+            | "REAL"
+            | "DOUBLE"
+            | "FLOAT8"
+            | "DECIMAL"
+            | "NUMERIC"
+            | "BOOLEAN"
+            | "BOOL"
+    );
+    if is_unquoted {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "''"))
+    }
+}
+
+/// Context when the cursor sits inside a `JOIN ... ON <partial>` condition.
+#[derive(Clone, Debug)]
+struct JoinOnContext {
+    typed_after_on: String,
+    replace_len: usize,
+}
+
+/// Detects whether `before_cursor` is actively writing a `JOIN ... ON <expr>` condition
+/// (returning `Some` right after `ON ` or while typing the first comparison inside `ON`).
+fn detect_join_on_context(before_cursor: &str) -> Option<JoinOnContext> {
+    // Only consider the segment after the last top-level ON keyword if preceded by a JOIN
+    let up = before_cursor.to_ascii_uppercase();
+    if !up.contains("JOIN") {
+        return None;
+    }
+
+    // Find last word-boundary `ON` followed by whitespace (not inside a word like `ACTION` or `JSON`)
+    let bytes = up.as_bytes();
+    let mut last_on_end: Option<usize> = None;
+    let mut i = 0usize;
+    while i + 2 <= bytes.len() {
+        if &bytes[i..i + 2] == b"ON" {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+            let next_ok = i + 2 < bytes.len() && bytes[i + 2].is_ascii_whitespace();
+            if prev_ok && next_ok {
+                last_on_end = Some(i + 2);
+            }
+        }
+        i += 1;
+    }
+    let on_end = last_on_end?;
+    let after_on = &before_cursor[on_end..];
+
+    // If a subsequent clause keyword or `=` already appeared, we're past the initial ON suggestion
+    let after_tokens = tokenize_sql_light(after_on);
+    if after_tokens.iter().any(|t| {
+        let u = t.to_ascii_uppercase();
+        matches!(
+            u.as_str(),
+            "WHERE" | "GROUP" | "ORDER" | "HAVING" | "QUALIFY" | "LIMIT" | "JOIN" | "UNION" | "="
+        )
+    }) {
+        return None;
+    }
+
+    // Make sure a `JOIN` actually preceded this `ON`
+    let before_on_tokens = tokenize_sql_light(&before_cursor[..on_end.saturating_sub(2)]);
+    if !before_on_tokens
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("JOIN"))
+    {
+        return None;
+    }
+
+    let trimmed = after_on.trim_start();
+    Some(JoinOnContext {
+        typed_after_on: trimmed.to_string(),
+        replace_len: trimmed.chars().count(),
+    })
+}
+
+fn type_family(data_type: &str) -> &'static str {
+    let up = data_type.trim().to_ascii_uppercase();
+    let base = up
+        .split(|c: char| c == '(' || c == '[' || c.is_whitespace())
+        .next()
+        .unwrap_or(&up);
+    if matches!(
+        base,
+        "TINYINT"
+            | "INT1"
+            | "SMALLINT"
+            | "INT2"
+            | "INTEGER"
+            | "INT"
+            | "INT4"
+            | "BIGINT"
+            | "INT8"
+            | "HUGEINT"
+            | "UTINYINT"
+            | "USMALLINT"
+            | "UINTEGER"
+            | "UBIGINT"
+            | "UHUGEINT"
+    ) {
+        "int"
+    } else if matches!(base, "VARCHAR" | "TEXT" | "CHAR" | "STRING") {
+        "str"
+    } else if base == "UUID" {
+        "uuid"
+    } else if matches!(base, "DATE" | "TIMESTAMP" | "TIMESTAMPTZ") {
+        "date"
+    } else {
+        "other"
+    }
+}
+
+fn singularize_table_name(name: &str) -> String {
+    let mut s = name.to_ascii_lowercase();
+    for prefix in ["dim_", "fact_", "stg_", "raw_", "mart_", "tbl_"] {
+        if let Some(stripped) = s.strip_prefix(prefix) {
+            if !stripped.is_empty() {
+                s = stripped.to_string();
+                break;
+            }
+        }
+    }
+    if s.len() > 3 && s.ends_with("ies") {
+        format!("{}y", &s[..s.len() - 3])
+    } else if s.len() > 2 && s.ends_with('s') && !s.ends_with("ss") {
+        s[..s.len() - 1].to_string()
+    } else {
+        s
+    }
+}
+
+fn is_generic_non_join_column(col: &str) -> bool {
+    matches!(
+        col.to_ascii_lowercase().as_str(),
+        "created_at"
+            | "updated_at"
+            | "deleted_at"
+            | "inserted_at"
+            | "modified_at"
+            | "created_by"
+            | "updated_by"
+            | "notes"
+            | "description"
+            | "comment"
+            | "comments"
+            | "status"
+            | "active"
+            | "is_active"
+            | "name"
+    )
+}
+
+fn table_ref_qualifier(tref: &TableRef) -> String {
+    if let Some(ref alias) = tref.alias {
+        quote_if_needed(alias)
+    } else {
+        quote_if_needed(&tref.table)
+    }
+}
+
+/// Generates smart `JOIN ... ON` condition suggestions comparing all preceding left tables against
+/// the newly joined right table using:
+/// 1) Declared FOREIGN KEY constraints (`🔗 FK join`)
+/// 2) Exact shared column names with compatible types (`⚡ matching key` / `matching col`)
+/// 3) Singularized table-name `_id` heuristics (`orders.customer_id = customers.id`)
+fn generate_join_on_suggestions(
+    table_refs: &[TableRef],
+    ctes: &[CteInfo],
+    meta: &ExplorerMetadata,
+    target_db: &str,
+    typed_after_on: &str,
+) -> Vec<CompletionItem> {
+    if table_refs.len() < 2 {
+        return Vec::new();
+    }
+    let right_ref = &table_refs[table_refs.len() - 1];
+    let left_refs = &table_refs[..table_refs.len() - 1];
+    let right_qual = table_ref_qualifier(right_ref);
+
+    let cols_for_ref = |tref: &TableRef| -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = columns_for_table_ref(tref, meta, target_db)
+            .into_iter()
+            .map(|c| (c.name.clone(), c.data_type.clone()))
+            .collect();
+        if out.is_empty() {
+            if let Some(cte) = ctes.iter().find(|c| c.name.eq_ignore_ascii_case(&tref.table)) {
+                out = cte
+                    .columns
+                    .iter()
+                    .map(|col| (col.clone(), String::new()))
+                    .collect();
+            }
+        }
+        out
+    };
+
+    let right_cols = cols_for_ref(right_ref);
+    let right_sing = singularize_table_name(&right_ref.table);
+    let mut results = Vec::new();
+    let mut seen = HashSet::new();
+
+    for left_ref in left_refs.iter().rev() {
+        let left_qual = table_ref_qualifier(left_ref);
+        let left_cols = cols_for_ref(left_ref);
+        let left_sing = singularize_table_name(&left_ref.table);
+
+        // Tier 1: Declared FOREIGN KEY constraints in either direction
+        for fk in &meta.foreign_keys {
+            let (l_col, r_col) = if fk.from_table.eq_ignore_ascii_case(&left_ref.table)
+                && fk.to_table.eq_ignore_ascii_case(&right_ref.table)
+            {
+                (&fk.from_column, &fk.to_column)
+            } else if fk.from_table.eq_ignore_ascii_case(&right_ref.table)
+                && fk.to_table.eq_ignore_ascii_case(&left_ref.table)
+            {
+                (&fk.to_column, &fk.from_column)
+            } else {
+                continue;
+            };
+            let expr = format!(
+                "{}.{} = {}.{}",
+                left_qual,
+                quote_if_needed(l_col),
+                right_qual,
+                quote_if_needed(r_col)
+            );
+            if let Some(ms) = fuzzy_match_score(&expr, typed_after_on) {
+                if seen.insert(expr.to_ascii_lowercase()) {
+                    results.push(CompletionItem {
+                        label: expr.clone(),
+                        insert_text: expr.clone(),
+                        cursor_back: 0,
+                        kind: CompletionKind::JoinCondition,
+                        detail: "FK join".to_string(),
+                        footer: format!(
+                            "Foreign key join: {}.{} -> {}.{}",
+                            fk.from_table, fk.from_column, fk.to_table, fk.to_column
+                        ),
+                        score: ms - 30,
+                        is_hint: false,
+                    });
+                }
+            }
+        }
+
+        // Tier 2: Shared column names between left & right table
+        for (l_name, l_type) in &left_cols {
+            for (r_name, r_type) in &right_cols {
+                if !l_name.eq_ignore_ascii_case(r_name) {
+                    continue;
+                }
+                if !l_type.is_empty()
+                    && !r_type.is_empty()
+                    && type_family(l_type) != type_family(r_type)
+                {
+                    continue;
+                }
+                let low = l_name.to_ascii_lowercase();
+                let is_key_like = low == "id"
+                    || low.ends_with("_id")
+                    || low.ends_with("_key")
+                    || low.ends_with("_code")
+                    || low.ends_with("_num");
+                let base_score = if is_key_like {
+                    -20
+                } else if is_generic_non_join_column(&low) {
+                    15
+                } else {
+                    -8
+                };
+                let expr = format!(
+                    "{}.{} = {}.{}",
+                    left_qual,
+                    quote_if_needed(l_name),
+                    right_qual,
+                    quote_if_needed(r_name)
+                );
+                if let Some(ms) = fuzzy_match_score(&expr, typed_after_on) {
+                    if seen.insert(expr.to_ascii_lowercase()) {
+                        results.push(CompletionItem {
+                            label: expr.clone(),
+                            insert_text: expr.clone(),
+                            cursor_back: 0,
+                            kind: CompletionKind::JoinCondition,
+                            detail: if is_key_like {
+                                "matching key".to_string()
+                            } else {
+                                "shared col".to_string()
+                            },
+                            footer: format!(
+                                "Join on shared column '{}' ({} = {})",
+                                l_name, left_ref.table, right_ref.table
+                            ),
+                            score: ms + base_score,
+                            is_hint: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Tier 3: Singularized table-name + `_id` heuristic (`o.customer_id = c.id` or `c.id = o.customer_id`)
+        let right_has_id = right_cols.iter().find(|(n, _)| n.eq_ignore_ascii_case("id"));
+        if let Some((r_id_name, r_id_type)) = right_has_id {
+            let target_fk_a = format!("{}_id", right_sing);
+            let target_fk_b = format!("{}_id", right_ref.table.to_ascii_lowercase());
+            for (l_name, l_type) in &left_cols {
+                let l_low = l_name.to_ascii_lowercase();
+                if (l_low == target_fk_a || l_low == target_fk_b)
+                    && (l_type.is_empty()
+                        || r_id_type.is_empty()
+                        || type_family(l_type) == type_family(r_id_type))
+                {
+                    let expr = format!(
+                        "{}.{} = {}.{}",
+                        left_qual,
+                        quote_if_needed(l_name),
+                        right_qual,
+                        quote_if_needed(r_id_name)
+                    );
+                    if let Some(ms) = fuzzy_match_score(&expr, typed_after_on) {
+                        if seen.insert(expr.to_ascii_lowercase()) {
+                            results.push(CompletionItem {
+                                label: expr.clone(),
+                                insert_text: expr.clone(),
+                                cursor_back: 0,
+                                kind: CompletionKind::JoinCondition,
+                                detail: "key match".to_string(),
+                                footer: format!(
+                                    "Key heuristic: {}.{} -> {}.{}",
+                                    left_ref.table, l_name, right_ref.table, r_id_name
+                                ),
+                                score: ms - 16,
+                                is_hint: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let left_has_id = left_cols.iter().find(|(n, _)| n.eq_ignore_ascii_case("id"));
+        if let Some((l_id_name, l_id_type)) = left_has_id {
+            let target_fk_a = format!("{}_id", left_sing);
+            let target_fk_b = format!("{}_id", left_ref.table.to_ascii_lowercase());
+            for (r_name, r_type) in &right_cols {
+                let r_low = r_name.to_ascii_lowercase();
+                if (r_low == target_fk_a || r_low == target_fk_b)
+                    && (r_type.is_empty()
+                        || l_id_type.is_empty()
+                        || type_family(r_type) == type_family(l_id_type))
+                {
+                    let expr = format!(
+                        "{}.{} = {}.{}",
+                        left_qual,
+                        quote_if_needed(l_id_name),
+                        right_qual,
+                        quote_if_needed(r_name)
+                    );
+                    if let Some(ms) = fuzzy_match_score(&expr, typed_after_on) {
+                        if seen.insert(expr.to_ascii_lowercase()) {
+                            results.push(CompletionItem {
+                                label: expr.clone(),
+                                insert_text: expr.clone(),
+                                cursor_back: 0,
+                                kind: CompletionKind::JoinCondition,
+                                detail: "key match".to_string(),
+                                footer: format!(
+                                    "Key heuristic: {}.{} -> {}.{}",
+                                    left_ref.table, l_id_name, right_ref.table, r_name
+                                ),
+                                score: ms - 16,
+                                is_hint: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    results.sort_by(|a, b| a.score.cmp(&b.score).then_with(|| a.label.cmp(&b.label)));
+    results
+}
+
 /// Core completion generator: returns `(replace_len_in_chars, ranked_items)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_completions(
@@ -1090,6 +1791,31 @@ pub(crate) fn compute_completions(
     let clause = detect_sql_clause(before_cursor);
     let ctes = extract_ctes(&statement);
     let table_refs = extract_table_refs(&statement);
+
+    // Smart `JOIN ... ON ` condition suggestions (Tier 1 FK + Tier 2 shared col + Tier 3 key heuristic)
+    if let Some(join_ctx) = detect_join_on_context(before_cursor) {
+        let before_refs = extract_table_refs(before_cursor);
+        let refs_for_join = if before_refs.len() >= 2 {
+            &before_refs
+        } else {
+            &table_refs
+        };
+        let mut join_items = generate_join_on_suggestions(
+            refs_for_join,
+            &ctes,
+            meta,
+            target_db,
+            &join_ctx.typed_after_on,
+        );
+        if !join_items.is_empty() {
+            // If user hasn't typed a dotted prefix yet (e.g. `ON ` or `ON o`), return join suggestions
+            // directly at the top so pressing Tab immediately inserts the full `o.customer_id = c.id`!
+            if !token.contains('.') {
+                join_items.truncate(15);
+                return (join_ctx.replace_len, join_items);
+            }
+        }
+    }
 
     let mut items: Vec<CompletionItem> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
