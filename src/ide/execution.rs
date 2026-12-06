@@ -1096,6 +1096,8 @@ pub(crate) enum WorkspaceAttachCmd {
     LoadSnapshots {
         alias: String,
     },
+    /// Background loader for live DuckDB & loaded-extension functions (`duckdb_functions()`).
+    LoadFunctions,
 }
 
 /// Live progress event streamed back to the IDE event loop from the workspace attach worker.
@@ -1120,7 +1122,12 @@ pub(crate) enum WorkspaceAttachEvent {
         db_info: Option<Box<crate::catalog::DatabaseInfo>>,
     },
     ColumnsWarmed {
+        db_name: String,
         terms: Vec<String>,
+        columns: Vec<crate::catalog::ColumnMeta>,
+    },
+    FunctionsLoaded {
+        functions: Vec<crate::catalog::FunctionMeta>,
     },
     SnapshotsLoaded {
         alias: String,
@@ -1317,13 +1324,17 @@ impl WorkspaceAttachWorker {
                                                                 break;
                                                             }
                                                             if !cancelled_slot.load(std::sync::atomic::Ordering::Acquire) {
-                                                                let terms = crate::catalog::load_database_column_dictionary(
+                                                                let (terms, columns) = crate::catalog::load_database_column_metadata(
                                                                     &slot_conn,
                                                                     &db_name_for_cols,
                                                                     &db_type_for_cols,
                                                                 );
-                                                                if !terms.is_empty() {
-                                                                    let _ = ev_tx_slot.send(WorkspaceAttachEvent::ColumnsWarmed { terms });
+                                                                if !terms.is_empty() || !columns.is_empty() {
+                                                                    let _ = ev_tx_slot.send(WorkspaceAttachEvent::ColumnsWarmed {
+                                                                        db_name: db_name_for_cols,
+                                                                        terms,
+                                                                        columns,
+                                                                    });
                                                                 }
                                                             }
                                                         }
@@ -1401,13 +1412,17 @@ impl WorkspaceAttachWorker {
                                                     break;
                                                 }
                                                 if !cancelled_bg.load(std::sync::atomic::Ordering::Acquire) {
-                                                    let terms = crate::catalog::load_database_column_dictionary(
+                                                    let (terms, columns) = crate::catalog::load_database_column_metadata(
                                                         &bg_conn,
                                                         &db_name_for_cols,
                                                         &db_type_for_cols,
                                                     );
-                                                    if !terms.is_empty() {
-                                                        let _ = ev_tx.send(WorkspaceAttachEvent::ColumnsWarmed { terms });
+                                                    if !terms.is_empty() || !columns.is_empty() {
+                                                        let _ = ev_tx.send(WorkspaceAttachEvent::ColumnsWarmed {
+                                                            db_name: db_name_for_cols,
+                                                            terms,
+                                                            columns,
+                                                        });
                                                     }
                                                 }
                                             }
@@ -1496,13 +1511,17 @@ impl WorkspaceAttachWorker {
                                         break;
                                     }
                                     if !cancelled_bg.load(std::sync::atomic::Ordering::Acquire) {
-                                        let terms = crate::catalog::load_database_column_dictionary(
+                                        let (terms, columns) = crate::catalog::load_database_column_metadata(
                                             &bg_conn,
                                             &db_name_for_cols,
                                             &db_type_for_cols,
                                         );
-                                        if !terms.is_empty() {
-                                            let _ = ev_tx.send(WorkspaceAttachEvent::ColumnsWarmed { terms });
+                                        if !terms.is_empty() || !columns.is_empty() {
+                                            let _ = ev_tx.send(WorkspaceAttachEvent::ColumnsWarmed {
+                                                db_name: db_name_for_cols,
+                                                terms,
+                                                columns,
+                                            });
                                         }
                                     }
                                 }
@@ -1633,13 +1652,17 @@ impl WorkspaceAttachWorker {
                                                             break;
                                                         }
                                                         if !cancelled_slot.load(std::sync::atomic::Ordering::Acquire) {
-                                                            let terms = crate::catalog::load_database_column_dictionary(
+                                                            let (terms, columns) = crate::catalog::load_database_column_metadata(
                                                                 &slot_conn,
                                                                 &db_name_for_cols,
                                                                 &db_type_for_cols,
                                                             );
-                                                            if !terms.is_empty() {
-                                                                let _ = ev_tx_slot.send(WorkspaceAttachEvent::ColumnsWarmed { terms });
+                                                            if !terms.is_empty() || !columns.is_empty() {
+                                                                let _ = ev_tx_slot.send(WorkspaceAttachEvent::ColumnsWarmed {
+                                                                    db_name: db_name_for_cols,
+                                                                    terms,
+                                                                    columns,
+                                                                });
                                                             }
                                                         }
                                                     }
@@ -1696,13 +1719,17 @@ impl WorkspaceAttachWorker {
                             }
                             if let Some((db_name_for_cols, db_type_for_cols)) = cols_info {
                                 if !cancelled_bg.load(std::sync::atomic::Ordering::Acquire) {
-                                    let terms = crate::catalog::load_database_column_dictionary(
+                                    let (terms, columns) = crate::catalog::load_database_column_metadata(
                                         &bg_conn,
                                         &db_name_for_cols,
                                         &db_type_for_cols,
                                     );
-                                    if !terms.is_empty() {
-                                        let _ = ev_tx.send(WorkspaceAttachEvent::ColumnsWarmed { terms });
+                                    if !terms.is_empty() || !columns.is_empty() {
+                                        let _ = ev_tx.send(WorkspaceAttachEvent::ColumnsWarmed {
+                                            db_name: db_name_for_cols,
+                                            terms,
+                                            columns,
+                                        });
                                     }
                                 }
                             }
@@ -1718,6 +1745,15 @@ impl WorkspaceAttachWorker {
                                     alias,
                                     snapshots: snaps,
                                 })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        WorkspaceAttachCmd::LoadFunctions => {
+                            let functions = crate::catalog::load_duckdb_functions(&bg_conn);
+                            if ev_tx
+                                .send(WorkspaceAttachEvent::FunctionsLoaded { functions })
                                 .is_err()
                             {
                                 break;

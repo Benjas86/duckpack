@@ -217,6 +217,30 @@ pub struct DatabaseInfo {
     pub snapshots_loaded: bool,
 }
 
+/// Structured column metadata for SQL IntelliSense (database, schema, table, column, and SQL data type).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColumnMeta {
+    pub database: String,
+    pub schema: String,
+    pub table: String,
+    pub name: String,
+    pub data_type: String,
+}
+
+/// Structured live DuckDB / extension function metadata for SQL IntelliSense.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FunctionMeta {
+    pub name: String,
+    /// One of `"scalar"`, `"aggregate"`, `"window"`, `"table"`, `"macro"`, `"table_macro"`.
+    pub kind: String,
+    /// Comma-separated parameter names/types (e.g. `"timestamp, format"`).
+    pub parameters: String,
+    /// Return type string (e.g. `"VARCHAR"`, `"BIGINT"`, or empty for table functions).
+    pub return_type: String,
+    /// Short documentation description from DuckDB's function catalog.
+    pub description: String,
+}
+
 /// Metadata holding all discoverable entities in the database and project.
 #[derive(Clone, Debug)]
 pub struct ExplorerMetadata {
@@ -232,6 +256,7 @@ pub struct ExplorerMetadata {
     pub snapshots: Vec<SnapshotEntry>,
     pub queries: Vec<String>,
     pub dictionary: Vec<String>,
+    pub columns: Vec<ColumnMeta>,
     pub secrets: Vec<(String, String)>,
     pub cloud_buckets: Vec<String>,
 }
@@ -1313,31 +1338,48 @@ pub fn load_explorer_metadata_with_options(
         }
     }
 
-    // Column names for autocomplete (optional so startup/refresh can warm columns asynchronously)
+    // Column names & types for autocomplete / IntelliSense (optional so startup/refresh can warm columns asynchronously)
+    let mut columns: Vec<ColumnMeta> = Vec::new();
     if include_columns {
-        if let Ok(mut stmt) = conn.prepare("SELECT database_name, schema_name, table_name, column_name FROM duckdb_columns() WHERE internal = false") {
+        if let Ok(mut stmt) = conn.prepare("SELECT database_name, schema_name, table_name, column_name, data_type FROM duckdb_columns() WHERE internal = false") {
             if let Ok(mut rows) = stmt.query([]) {
                 while let Ok(Some(row)) = rows.next() {
                     if let (Ok(db), Ok(schema), Ok(table), Ok(col)) = (row.get::<_, String>(0), row.get::<_, String>(1), row.get::<_, String>(2), row.get::<_, String>(3)) {
+                        let data_type: String = row.get(4).unwrap_or_default();
                         dictionary.push(col.clone());
                         dictionary.push(format!("{}.{}", table, col));
                         dictionary.push(format!("{}.{}.{}", db, table, col));
                         dictionary.push(format!("{}.{}.{}.{}", db, schema, table, col));
+                        columns.push(ColumnMeta {
+                            database: db,
+                            schema,
+                            table,
+                            name: col,
+                            data_type,
+                        });
                     }
                 }
             }
         }
 
         if is_remote_multi_db {
-            let quack_col_sql = "SELECT database_name, schema_name, table_name, column_name FROM target_db.query('SELECT database_name, schema_name, table_name, column_name FROM duckdb_columns() WHERE internal = false')";
+            let quack_col_sql = "SELECT database_name, schema_name, table_name, column_name, data_type FROM target_db.query('SELECT database_name, schema_name, table_name, column_name, data_type FROM duckdb_columns() WHERE internal = false')";
             if let Ok(mut stmt) = conn.prepare(quack_col_sql) {
                 if let Ok(mut rows) = stmt.query([]) {
                     while let Ok(Some(row)) = rows.next() {
                         if let (Ok(db), Ok(schema), Ok(table), Ok(col)) = (row.get::<_, String>(0), row.get::<_, String>(1), row.get::<_, String>(2), row.get::<_, String>(3)) {
+                            let data_type: String = row.get(4).unwrap_or_default();
                             dictionary.push(col.clone());
                             dictionary.push(format!("{}.{}", table, col));
                             dictionary.push(format!("{}.{}.{}", db, table, col));
                             dictionary.push(format!("{}.{}.{}.{}", db, schema, table, col));
+                            columns.push(ColumnMeta {
+                                database: db,
+                                schema,
+                                table,
+                                name: col,
+                                data_type,
+                            });
                         }
                     }
                 }
@@ -1346,10 +1388,10 @@ pub fn load_explorer_metadata_with_options(
 
         for (name, typ, _, _) in &raw_dbs {
             if typ.eq_ignore_ascii_case("quack") {
-                let inner_cols = "SELECT schema_name, table_name, column_name FROM duckdb_columns() WHERE internal = false";
+                let inner_cols = "SELECT schema_name, table_name, column_name, data_type FROM duckdb_columns() WHERE internal = false";
                 let sql = if is_remote_multi_db {
                     let mid_sql = format!(
-                        "SELECT {} AS database_name, schema_name, table_name, column_name FROM {}.query({})",
+                        "SELECT {} AS database_name, schema_name, table_name, column_name, data_type FROM {}.query({})",
                         quote_literal(name),
                         quote_ident(name),
                         quote_literal(inner_cols)
@@ -1357,7 +1399,7 @@ pub fn load_explorer_metadata_with_options(
                     wrap_quack_alias_query("target_db", &mid_sql)
                 } else {
                     format!(
-                        "SELECT {} AS database_name, schema_name, table_name, column_name FROM {}.query({})",
+                        "SELECT {} AS database_name, schema_name, table_name, column_name, data_type FROM {}.query({})",
                         quote_literal(name),
                         quote_ident(name),
                         quote_literal(inner_cols)
@@ -1367,10 +1409,18 @@ pub fn load_explorer_metadata_with_options(
                     if let Ok(mut rows) = stmt.query([]) {
                         while let Ok(Some(row)) = rows.next() {
                             if let (Ok(db), Ok(schema), Ok(table), Ok(col)) = (row.get::<_, String>(0), row.get::<_, String>(1), row.get::<_, String>(2), row.get::<_, String>(3)) {
+                                let data_type: String = row.get(4).unwrap_or_default();
                                 dictionary.push(col.clone());
                                 dictionary.push(format!("{}.{}", table, col));
                                 dictionary.push(format!("{}.{}.{}", db, table, col));
                                 dictionary.push(format!("{}.{}.{}.{}", db, schema, table, col));
+                                columns.push(ColumnMeta {
+                                    database: db,
+                                    schema,
+                                    table,
+                                    name: col,
+                                    data_type,
+                                });
                             }
                         }
                     }
@@ -1405,6 +1455,7 @@ pub fn load_explorer_metadata_with_options(
         snapshots,
         queries,
         dictionary,
+        columns,
         secrets,
         cloud_buckets,
     }
@@ -1655,25 +1706,26 @@ pub fn load_single_database_metadata(
     })
 }
 
-/// Scoped per-database autocomplete column dictionary loader (`WHERE database_name = '<db_name>'`).
-/// Runs in a low-priority background pass after tables/views are already visible in Explorer.
-pub fn load_database_column_dictionary(
+/// Scoped per-database column metadata loader (`WHERE database_name = '<db_name>'`).
+/// Returns both flat autocomplete terms and typed `ColumnMeta` entries in a single pass.
+pub fn load_database_column_metadata(
     conn: &Connection,
     db_name: &str,
     db_type: &str,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<ColumnMeta>) {
     let mut terms = Vec::new();
+    let mut columns = Vec::new();
     let sql = if db_type.eq_ignore_ascii_case("quack") {
-        let inner = "SELECT schema_name, table_name, column_name FROM duckdb_columns() WHERE internal = false";
+        let inner = "SELECT schema_name, table_name, column_name, data_type FROM duckdb_columns() WHERE internal = false";
         format!(
-            "SELECT {} AS database_name, schema_name, table_name, column_name FROM {}.query({})",
+            "SELECT {} AS database_name, schema_name, table_name, column_name, data_type FROM {}.query({})",
             quote_literal(db_name),
             quote_ident(db_name),
             quote_literal(inner)
         )
     } else {
         format!(
-            "SELECT database_name, schema_name, table_name, column_name FROM duckdb_columns() WHERE internal = false AND database_name = '{}'",
+            "SELECT database_name, schema_name, table_name, column_name, data_type FROM duckdb_columns() WHERE internal = false AND database_name = '{}'",
             db_name.replace('\'', "''")
         )
     };
@@ -1687,17 +1739,79 @@ pub fn load_database_column_dictionary(
                     row.get::<_, String>(2),
                     row.get::<_, String>(3),
                 ) {
+                    let data_type: String = row.get(4).unwrap_or_default();
                     terms.push(col.clone());
                     terms.push(format!("{}.{}", table, col));
                     terms.push(format!("{}.{}.{}", db, table, col));
                     terms.push(format!("{}.{}.{}.{}", db, schema, table, col));
+                    columns.push(ColumnMeta {
+                        database: db,
+                        schema,
+                        table,
+                        name: col,
+                        data_type,
+                    });
                 }
             }
         }
     }
     terms.sort();
     terms.dedup();
-    terms
+    (terms, columns)
+}
+
+/// Scoped per-database autocomplete column dictionary loader (`WHERE database_name = '<db_name>'`).
+/// Runs in a low-priority background pass after tables/views are already visible in Explorer.
+pub fn load_database_column_dictionary(
+    conn: &Connection,
+    db_name: &str,
+    db_type: &str,
+) -> Vec<String> {
+    load_database_column_metadata(conn, db_name, db_type).0
+}
+
+/// Loads live DuckDB & loaded-extension functions from `duckdb_functions()` for SQL IntelliSense.
+pub fn load_duckdb_functions(conn: &Connection) -> Vec<FunctionMeta> {
+    let sql = "SELECT \
+        function_name, \
+        any_value(function_type) AS function_type, \
+        COALESCE(any_value(array_to_string(parameters, ', ')) FILTER (WHERE parameters IS NOT NULL AND len(parameters) > 0), '') AS params, \
+        COALESCE(any_value(return_type) FILTER (WHERE return_type IS NOT NULL), '') AS return_type, \
+        COALESCE(any_value(description) FILTER (WHERE description IS NOT NULL AND description <> ''), '') AS description \
+        FROM duckdb_functions() \
+        WHERE function_type IN ('scalar', 'aggregate', 'window', 'table', 'macro', 'table_macro') \
+          AND regexp_matches(function_name, '^[a-zA-Z_][a-zA-Z0-9_]*$') \
+          AND NOT starts_with(function_name, '__') \
+        GROUP BY function_name \
+        ORDER BY function_name";
+
+    let mut funcs = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(sql) {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(row)) = rows.next() {
+                if let (Ok(name), Ok(kind)) = (row.get::<_, String>(0), row.get::<_, String>(1)) {
+                    let parameters: String = row.get(2).unwrap_or_default();
+                    let return_type: String = row.get(3).unwrap_or_default();
+                    let description: String = row.get(4).unwrap_or_default();
+                    funcs.push(FunctionMeta {
+                        name,
+                        kind,
+                        parameters,
+                        return_type,
+                        description,
+                    });
+                }
+            }
+        }
+    }
+    funcs
+}
+
+/// Replaces cached `ColumnMeta` entries for `db_name` with freshly loaded columns (O(1) catalog scope).
+pub fn merge_column_metadata(meta: &mut ExplorerMetadata, db_name: &str, columns: Vec<ColumnMeta>) {
+    meta.columns
+        .retain(|c| !c.database.eq_ignore_ascii_case(db_name));
+    meta.columns.extend(columns);
 }
 
 /// Merges an incrementally loaded `DatabaseInfo` into an existing `ExplorerMetadata` in O(N) memory,

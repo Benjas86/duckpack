@@ -1373,6 +1373,7 @@ fn test_explorer_nodes_secrets_and_cloud_buckets() {
         snapshots: vec![],
         queries: vec![],
         dictionary: vec![],
+        columns: vec![],
         secrets: vec![("my_s3_secret".to_string(), "s3".to_string())],
         cloud_buckets: vec!["s3://analytics-lake".to_string()],
     };
@@ -2144,6 +2145,7 @@ fn test_ducklake_snapshots_explorer_and_time_travel_modal() {
         snapshots: vec![],
         queries: vec![],
         dictionary: vec![],
+        columns: vec![],
         secrets: vec![],
         cloud_buckets: vec![],
     };
@@ -2966,7 +2968,7 @@ lazy = true
                     merge_database_into_metadata(&mut live_meta, *db_info);
                     connected_aliases.insert(alias);
                 }
-                execution::WorkspaceAttachEvent::ColumnsWarmed { terms } => {
+                execution::WorkspaceAttachEvent::ColumnsWarmed { terms, .. } => {
                     warmed_terms.extend(terms.clone());
                     merge_dictionary_terms(&mut live_meta, terms);
                 }
@@ -3297,5 +3299,140 @@ lazy_by_default = false
     assert!(proj_groups.is_empty());
 
     worker.shutdown();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_sql_intellisense_context_aliases_ctes_functions_and_popup_render() {
+    use crate::ide::intellisense::{
+        CompletionKind, IntellisenseState, cursor_in_string_or_comment, render_intellisense_popup,
+    };
+
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE SCHEMA mart;
+         CREATE TABLE orders (order_id BIGINT, customer_id INT, total_amount DOUBLE);
+         CREATE TABLE mart.daily_rev (rev_date DATE, net_revenue DOUBLE);",
+    )
+    .unwrap();
+    let temp_dir = std::env::temp_dir().join(format!(
+        "duckpack_intellisense_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let meta = load_explorer_metadata(&conn, &temp_dir, false);
+    let funcs = load_duckdb_functions(&conn);
+    assert!(
+        funcs.iter().any(|f| f.name.eq_ignore_ascii_case("strftime")),
+        "Live duckdb_functions() loader must discover built-in functions like strftime"
+    );
+
+    let lazy_pending = vec![PendingWorkspaceNode {
+        entry: crate::workspace::WorkspaceAttachment {
+            alias: "archive_lake".to_string(),
+            attach_type: "ducklake".to_string(),
+            lazy: true,
+            ..Default::default()
+        },
+        state: PendingAttachState::Lazy,
+    }];
+
+    let mut is = IntellisenseState::new();
+
+    // 1. Table alias resolution even when cursor is in SELECT ABOVE the FROM clause!
+    let lines_alias = vec![
+        "SELECT o.tot".to_string(),
+        "FROM orders o".to_string(),
+    ];
+    is.update(&lines_alias, 0, 12, &meta, &funcs, "memory", &lazy_pending, &[], false);
+    assert!(is.is_open);
+    assert_eq!(is.replace_len, 3);
+    assert_eq!(is.items[0].label, "total_amount");
+    assert_eq!(is.items[0].kind, CompletionKind::Column);
+    assert!(is.items[0].detail.contains("DOUBLE"));
+
+    // 2. Clause-aware FROM completion prioritizes CTEs & tables
+    let lines_cte = vec![
+        "WITH recent_orders AS (SELECT order_id, total_amount AS amt FROM orders)".to_string(),
+        "SELECT * FROM rec".to_string(),
+    ];
+    is.update(&lines_cte, 1, 17, &meta, &funcs, "memory", &lazy_pending, &[], false);
+    assert!(is.is_open);
+    assert_eq!(is.items[0].label, "recent_orders");
+    assert_eq!(is.items[0].kind, CompletionKind::Cte);
+
+    // 3. CTE dot completion resolves projected column alias `amt`!
+    let lines_cte_dot = vec![
+        "WITH recent_orders AS (SELECT order_id, total_amount AS amt FROM orders)".to_string(),
+        "SELECT r.a FROM recent_orders r".to_string(),
+    ];
+    is.update(&lines_cte_dot, 1, 10, &meta, &funcs, "memory", &lazy_pending, &[], false);
+    assert!(is.is_open);
+    assert!(is.items.iter().any(|it| it.label == "amt" && it.kind == CompletionKind::Column));
+
+    // 4. Multi-part dot chain (`memory.mart.` -> `daily_rev`)
+    let lines_dot_chain = vec!["SELECT * FROM memory.mart.".to_string()];
+    is.update(&lines_dot_chain, 0, 26, &meta, &funcs, "memory", &lazy_pending, &[], false);
+    assert!(is.is_open);
+    assert!(is.items.iter().any(|it| it.label == "daily_rev" && it.kind == CompletionKind::Table));
+
+    // 5. Lazy catalog dot hint (`archive_lake.` shows non-insertable hint, never blocks!)
+    let lines_lazy = vec!["SELECT * FROM archive_lake.".to_string()];
+    is.update(&lines_lazy, 0, 27, &meta, &funcs, "memory", &lazy_pending, &[], false);
+    assert!(is.is_open);
+    assert!(is.items[0].is_hint && is.items[0].label.contains("lazy"));
+
+    // 6. Suppresses auto-trigger inside strings & comments (manual Ctrl+Space still works)
+    let lines_str = vec!["SELECT 'orders.'".to_string()];
+    assert!(cursor_in_string_or_comment(&lines_str, 0, 15));
+    is.update(&lines_str, 0, 15, &meta, &funcs, "memory", &lazy_pending, &[], false);
+    assert!(!is.is_open, "Auto-trigger must stay silent inside string literals");
+
+    let lines_comment = vec!["-- SELECT ord".to_string()];
+    assert!(cursor_in_string_or_comment(&lines_comment, 0, 13));
+    is.update(&lines_comment, 0, 13, &meta, &funcs, "memory", &lazy_pending, &[], false);
+    assert!(!is.is_open, "Auto-trigger must stay silent inside SQL comments");
+
+    // 7. Function acceptance inserts `strftime()` and places cursor inside parentheses `strftime(|)`
+    let mut tab = EditorTab::new("memory".to_string());
+    tab.textarea.insert_str("SELECT strft");
+    let lines_fn: Vec<String> = tab.textarea.lines().to_vec();
+    let cur = tab.textarea.cursor();
+    is.update(&lines_fn, cur.0, cur.1, &meta, &funcs, "memory", &lazy_pending, &[], false);
+    assert!(is.is_open);
+    let strf_idx = is
+        .items
+        .iter()
+        .position(|it| it.label.eq_ignore_ascii_case("strftime"))
+        .expect("strftime should appear in IntelliSense");
+    is.selected_index = strf_idx;
+    let _ = accept_intellisense_selection(&mut tab, &mut is);
+    assert_eq!(tab.textarea.lines()[0], "SELECT strftime()");
+    assert_eq!(
+        tab.textarea.cursor(),
+        (0, "SELECT strftime(".len()),
+        "Cursor should be positioned inside function parentheses"
+    );
+
+    // 8. Popup renderer works cleanly both below cursor and flipped above near bottom of Editor
+    is.update(&lines_alias, 0, 12, &meta, &funcs, "memory", &lazy_pending, &[], false);
+    assert!(is.is_open);
+    let backend = ratatui::backend::TestBackend::new(100, 30);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal
+        .draw(|f| {
+            let ed_rect = Rect::new(20, 2, 78, 16);
+            render_intellisense_popup(f, &mut is, ed_rect, 1, 12);
+            assert!(is.popup_rect.y >= 4, "Popup should render below cursor row 1");
+            // Near bottom edge -> flips above cursor
+            render_intellisense_popup(f, &mut is, ed_rect, 13, 12);
+            assert!(is.popup_rect.y < 15, "Popup should flip above cursor near bottom edge");
+        })
+        .unwrap();
+
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

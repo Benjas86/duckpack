@@ -58,7 +58,7 @@ duckpack explore --env staging
 | **Editor** | `Ctrl+E` / `F5` | **Execute query** in background (or execute highlighted selection only) while Explorer/Editor/Tabs remain responsive |
 | | `Shift + Arrows` | Highlight a sub-statement to run only the selected SQL on `Ctrl+E` |
 | | `F2` | **Database Quick-Picker:** switch active tab's target catalog (`▲`/`▼` or `j`/`k`, `Enter`) |
-| | `Ctrl+Space` | **Intelligent Autocomplete** (prioritizes active tab's catalog objects & columns) |
+| | `Ctrl+Space` / `Alt+I` | **SQL IntelliSense Dropdown:** context-aware floating popup (auto-opens on `.` and 2+ chars; `Tab` accepts, `↑`/`↓` + `Enter` picks, `Esc` dismisses; `Alt+I` toggles auto-trigger) |
 | | `Ctrl+F` | **Auto-format** SQL statement |
 | | `Ctrl+S` | **Save** active query or project file to disk (clears dirty `*` badge) |
 | | `Ctrl+Y` / `Ctrl+C` | **Copy** selection to OS system clipboard |
@@ -151,6 +151,18 @@ When launching `duckpack explore` with declarative `[[attach]]` entries in `duck
 - `🔒 finance_lake (missing QUACK_FINANCE_TOKEN)` — missing env var detected upfront
 
 Press **`Enter`** or **`r`** on any lazy, offline, or missing-env node to connect/retry it asynchronously without freezing the editor, or press **`Shift+A`** to connect **all** lazy catalogs in parallel (pair with `[workspace] lazy_by_default = true` in `duckpack.toml` for large multi-DuckLake workspaces).
+
+### Context-Aware SQL IntelliSense (`Ctrl+Space` / Auto-Trigger / `Alt+I`)
+
+DuckPack includes a floating VS Code / SSMS-style SQL IntelliSense dropdown anchored to your cursor in the Editor:
+- **Auto-Trigger:** Opens automatically when typing `.` (dot) or 2+ identifier characters (suppressed inside `'string literals'` and `--` / `/* */` comments). Press **`Ctrl+Space`** to open manually anytime, or **`Alt+I`** to toggle auto-trigger on/off.
+- **Non-Intrusive Acceptance:** Press **`Tab`** to accept immediately, **`↑`/`↓`** (or `PgUp`/`PgDn`) + **`Enter`** to pick from the list (pressing `Enter` without navigating inserts a normal newline and dismisses), **`Esc`** to dismiss, or click any row with the mouse.
+- **SQL Context Intelligence:**
+  - **Clause-aware ranking:** Prioritizes CTEs, tables, views, catalogs, and table functions after `FROM`/`JOIN`, and referenced table columns + scalar/aggregate functions in `SELECT`/`WHERE`/`ON`/`GROUP BY`/`ORDER BY`/`QUALIFY`.
+  - **Table alias resolution:** `SELECT o.<cursor> FROM sales_lake.orders o` resolves `o` directly to columns of `sales_lake.orders` (with SQL data types).
+  - **Multi-part dot chains:** Browse `catalog.`, `catalog.schema.`, and `catalog.schema.table.` inline; typing `lazy_catalog.` shows a non-blocking hint to connect it in Explorer.
+  - **CTE awareness:** Tracks `WITH cte AS (...)` names and projected columns.
+  - **Live DuckDB + extension functions & snippets:** Queries `duckdb_functions()` asynchronously in the background (so `strftime()`, `read_parquet()`, `ducklake_snapshots()`, etc. appear with parameter signatures and return types, auto-placing the cursor inside `()`), plus UPPERCASE SQL keywords, data types, and common DuckDB snippets (`QUALIFY row_number()`, `AT (VERSION => ...)`, etc.).
 
 ### Non-Blocking Background Queries & Guarded Cancellation (`Esc` → `[y/N]`)
 

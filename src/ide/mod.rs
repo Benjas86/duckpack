@@ -1,6 +1,7 @@
 pub mod editor;
 pub mod execution;
 pub mod explorer;
+pub mod intellisense;
 pub mod modals;
 
 pub use crate::catalog::*;
@@ -484,6 +485,32 @@ fn sync_active_database_marker(meta: &mut ExplorerMetadata, active_db: &str) {
     }
 }
 
+/// Accepts the currently highlighted SQL IntelliSense suggestion into `tab`, replacing
+/// `intellisense.replace_len` chars before the cursor and positioning the cursor inside `()`
+/// for functions or snippets. Returns an optional status message (e.g. for non-insertable hints).
+fn accept_intellisense_selection(
+    tab: &mut EditorTab,
+    intellisense: &mut intellisense::IntellisenseState,
+) -> Option<String> {
+    let item = intellisense.selected_item()?.clone();
+    let replace_len = intellisense.replace_len;
+    intellisense.close();
+
+    if item.is_hint {
+        return Some(item.footer);
+    }
+
+    for _ in 0..replace_len {
+        tab.textarea.delete_char();
+    }
+    tab.textarea.insert_str(&item.insert_text);
+    for _ in 0..item.cursor_back {
+        tab.textarea.move_cursor(tui_textarea::CursorMove::Back);
+    }
+    tab.is_dirty = true;
+    None
+}
+
 /// Ensures a DuckLake database's snapshots are loaded on-demand (e.g. before opening Time-Travel `t`).
 fn ensure_ducklake_snapshots_loaded(
     meta: &mut ExplorerMetadata,
@@ -711,6 +738,9 @@ pub fn run_ide_loop_with_deferred_workspace(
     let mut ws_attach_connected: usize = 0;
     let mut ws_attach_in_flight: bool = false;
     let mut ws_snapshots_in_flight: usize = 0;
+    let mut ws_functions_in_flight: bool = false;
+    let mut duckdb_functions: Vec<FunctionMeta> = Vec::new();
+    let mut intellisense = intellisense::IntellisenseState::new();
     let mut refreshing_catalogs: HashSet<String> = HashSet::new();
     let mut ws_spinner_frame: usize = 0;
     let mut column_cache = ExplorerColumnCache::new();
@@ -838,6 +868,23 @@ pub fn run_ide_loop_with_deferred_workspace(
         false,
         !is_deferred_startup,
     );
+
+    // Warm live DuckDB + extension functions asynchronously in background for SQL IntelliSense
+    if ws_attach_worker.is_none() {
+        if let Ok(w) = execution::WorkspaceAttachWorker::spawn(
+            conn,
+            project_dir.clone(),
+            env_profile.map(String::from),
+            is_quack,
+        ) {
+            ws_attach_worker = Some(w);
+        }
+    }
+    if let Some(worker) = ws_attach_worker.as_ref() {
+        if worker.send(execution::WorkspaceAttachCmd::LoadFunctions) {
+            ws_functions_in_flight = true;
+        }
+    }
     let mut tabs: Vec<EditorTab> = vec![EditorTab::new(meta.active_database.clone())];
     let mut active_tab_index: usize = 0;
     let mut db_picker_modal = DatabasePickerModalState::new();
@@ -875,11 +922,6 @@ pub fn run_ide_loop_with_deferred_workspace(
     let mut attach_modal = AttachModalState::new();
     let mut secret_modal = SecretModalState::new();
     let mut add_bucket_modal = AddBucketModalState::new();
-
-    let mut dictionary = meta.dictionary.clone();
-    let mut autocomplete_matches: Vec<String> = Vec::new();
-    let mut autocomplete_index = 0;
-    let mut autocomplete_original_word = String::new();
 
     let queries_dir = project_dir.join("queries");
 
@@ -1109,8 +1151,6 @@ pub fn run_ide_loop_with_deferred_workspace(
                         &mut meta,
                         &tabs[active_tab_index].target_database,
                     );
-                    dictionary = meta.dictionary.clone();
-                    autocomplete_matches.clear();
 
                     if active_bg_query.is_none() {
                         if select_as_active {
@@ -1124,9 +1164,17 @@ pub fn run_ide_loop_with_deferred_workspace(
                     }
                     ws_ui_dirty = true;
                 }
-                execution::WorkspaceAttachEvent::ColumnsWarmed { terms } => {
+                execution::WorkspaceAttachEvent::ColumnsWarmed {
+                    db_name,
+                    terms,
+                    columns,
+                } => {
                     merge_dictionary_terms(&mut meta, terms);
-                    dictionary = meta.dictionary.clone();
+                    merge_column_metadata(&mut meta, &db_name, columns);
+                }
+                execution::WorkspaceAttachEvent::FunctionsLoaded { functions } => {
+                    duckdb_functions = functions;
+                    ws_functions_in_flight = false;
                 }
                 execution::WorkspaceAttachEvent::CatalogRefreshed { alias, db_info } => {
                     refreshing_catalogs.remove(&alias.to_ascii_lowercase());
@@ -1138,8 +1186,6 @@ pub fn run_ide_loop_with_deferred_workspace(
                             &mut meta,
                             &tabs[active_tab_index].target_database,
                         );
-                        dictionary = meta.dictionary.clone();
-                        autocomplete_matches.clear();
                         if active_bg_query.is_none() {
                             status_msg = format!(
                                 "✓ Refreshed catalog '{}' ({} table(s), {} view(s)).",
@@ -1237,6 +1283,13 @@ pub fn run_ide_loop_with_deferred_workspace(
                     ws_attach_total = 0;
                     ws_attach_done = 0;
                     ws_attach_connected = 0;
+                    // Refresh DuckDB functions once after attachments finish so extension functions
+                    // (ducklake_snapshots, mssql_scan, quack_*, etc.) appear in IntelliSense!
+                    if let Some(worker) = ws_attach_worker.as_ref() {
+                        if worker.send(execution::WorkspaceAttachCmd::LoadFunctions) {
+                            ws_functions_in_flight = true;
+                        }
+                    }
                     ws_ui_dirty = true;
                 }
             }
@@ -1285,8 +1338,6 @@ pub fn run_ide_loop_with_deferred_workspace(
                 column_cache.clear();
                 meta = load_explorer_metadata_with_options(conn, project_dir, is_quack, false, true);
                 sync_active_database_marker(&mut meta, &tabs[active_tab_index].target_database);
-                dictionary = meta.dictionary.clone();
-                autocomplete_matches.clear();
                 explorer_items = build_db_explorer_items(
                     &meta,
                     &expanded_groups,
@@ -1800,6 +1851,18 @@ pub fn run_ide_loop_with_deferred_workspace(
             }
             current_results_rect = right_chunks[2];
 
+            // Floating SQL IntelliSense dropdown (anchored to Editor cursor, underneath global modals)
+            if focus == FocusPane::Editor && intellisense.is_open {
+                let cursor = tabs[active_tab_index].textarea.cursor();
+                intellisense::render_intellisense_popup(
+                    f,
+                    &mut intellisense,
+                    current_editor_rect,
+                    cursor.0,
+                    cursor.1,
+                );
+            }
+
             // Modal overlays
             if exit_confirm_modal.is_open {
                 let dirty_count = tabs.iter().filter(|t| t.is_dirty).count();
@@ -1944,6 +2007,7 @@ pub fn run_ide_loop_with_deferred_workspace(
             || ws_attach_in_flight
             || has_connecting_workspace
             || ws_snapshots_in_flight > 0
+            || ws_functions_in_flight
             || !refreshing_catalogs.is_empty()
         {
             if event::poll(Duration::from_millis(80))? {
@@ -1976,6 +2040,36 @@ pub fn run_ide_loop_with_deferred_workspace(
         match ev {
             Event::Mouse(mouse) => {
                 if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                    // Click inside floating SQL IntelliSense popup accepts the clicked suggestion immediately
+                    if focus == FocusPane::Editor && intellisense.is_open {
+                        if mouse.row >= intellisense.list_rect.top()
+                            && mouse.row < intellisense.list_rect.bottom()
+                            && mouse.column >= intellisense.list_rect.left()
+                            && mouse.column < intellisense.list_rect.right()
+                        {
+                            let clicked_idx = (mouse.row - intellisense.list_rect.top()) as usize
+                                + intellisense.scroll_offset;
+                            if clicked_idx < intellisense.items.len() {
+                                intellisense.selected_index = clicked_idx;
+                                if let Some(msg) = accept_intellisense_selection(
+                                    &mut tabs[active_tab_index],
+                                    &mut intellisense,
+                                ) {
+                                    status_msg = msg;
+                                }
+                            }
+                            continue;
+                        } else if mouse.row < intellisense.popup_rect.top()
+                            || mouse.row >= intellisense.popup_rect.bottom()
+                            || mouse.column < intellisense.popup_rect.left()
+                            || mouse.column >= intellisense.popup_rect.right()
+                        {
+                            intellisense.close();
+                        } else {
+                            continue;
+                        }
+                    }
+
                     if exit_confirm_modal.is_open {
                         if mouse.row == current_exit_dialog_rect.bottom().saturating_sub(2) {
                             let center_x = current_exit_dialog_rect.left()
@@ -2870,15 +2964,26 @@ pub fn run_ide_loop_with_deferred_workspace(
                                 explorer_width_percent.saturating_sub(5).max(15);
                             status_msg = format!("Explorer width: {}%", explorer_width_percent);
                             continue;
+                        } else if key.code == KeyCode::Char('i') || key.code == KeyCode::Char('I') {
+                            intellisense.auto_enabled = !intellisense.auto_enabled;
+                            if !intellisense.auto_enabled {
+                                intellisense.close();
+                            }
+                            status_msg = if intellisense.auto_enabled {
+                                "IntelliSense auto-trigger: ON (Alt+I to toggle)".to_string()
+                            } else {
+                                "IntelliSense auto-trigger: OFF (Ctrl+Space still works | Alt+I to toggle)"
+                                    .to_string()
+                            };
+                            continue;
                         }
                     }
 
-                    // Global Esc: dismiss autocomplete first; if a query is running, prompt [y/N]
+                    // Global Esc: dismiss IntelliSense first; if a query is running, prompt [y/N]
                     // to cancel it instead of quitting immediately; otherwise open exit prompt.
                     if key.code == KeyCode::Esc {
-                        if !autocomplete_matches.is_empty() {
-                            autocomplete_matches.clear();
-                            autocomplete_index = 0;
+                        if intellisense.is_open {
+                            intellisense.close();
                         } else if let Some(ref mut bg) = active_bg_query {
                             if !bg.cancelling {
                                 bg.confirming_cancel = true;
@@ -2891,8 +2996,18 @@ pub fn run_ide_loop_with_deferred_workspace(
                         continue;
                     }
 
-                    // Global tab navigation (forward)
+                    // Global Tab: accepts IntelliSense when open in Editor; otherwise cycles panes forward
                     if key.code == KeyCode::Tab {
+                        if focus == FocusPane::Editor && intellisense.is_open {
+                            if let Some(msg) = accept_intellisense_selection(
+                                &mut tabs[active_tab_index],
+                                &mut intellisense,
+                            ) {
+                                status_msg = msg;
+                            }
+                            continue;
+                        }
+                        intellisense.close();
                         focus = match focus {
                             FocusPane::Explorer => FocusPane::Editor,
                             FocusPane::Editor => FocusPane::Results,
@@ -2903,6 +3018,7 @@ pub fn run_ide_loop_with_deferred_workspace(
 
                     // Global tab navigation (backward)
                     if key.code == KeyCode::BackTab {
+                        intellisense.close();
                         focus = match focus {
                             FocusPane::Explorer => FocusPane::Results,
                             FocusPane::Editor => FocusPane::Explorer,
@@ -2924,16 +3040,19 @@ pub fn run_ide_loop_with_deferred_workspace(
                     if key.code == KeyCode::Char('f')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
                     {
+                        intellisense.close();
                         format_query = true;
                     }
                     if key.code == KeyCode::Char('t')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
                     {
+                        intellisense.close();
                         new_tab = true;
                     }
                     if key.code == KeyCode::Char('w')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
                     {
+                        intellisense.close();
                         if let Some(ref bg) = active_bg_query {
                             if bg.tab_index == active_tab_index {
                                 status_msg = "Cannot close tab while its query is running — press Esc to cancel first.".to_string();
@@ -2957,11 +3076,13 @@ pub fn run_ide_loop_with_deferred_workspace(
                     if key.code == KeyCode::Char('n')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
                     {
+                        intellisense.close();
                         active_tab_index = (active_tab_index + 1) % tabs.len();
                     }
                     if key.code == KeyCode::Char('p')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
                     {
+                        intellisense.close();
                         if active_tab_index == 0 {
                             active_tab_index = tabs.len() - 1;
                         } else {
@@ -3816,131 +3937,74 @@ pub fn run_ide_loop_with_deferred_workspace(
                                 && key.modifiers.contains(KeyModifiers::CONTROL)
                             {
                                 let cursor = tabs[active_tab_index].textarea.cursor();
-                                if cursor.0 < tabs[active_tab_index].textarea.lines().len() {
-                                    let line = &tabs[active_tab_index].textarea.lines()[cursor.0];
-                                    if cursor.1 <= line.chars().count() {
-                                        let char_idx = cursor.1;
-                                        let prefix: String = line.chars().take(char_idx).collect();
-
-                                        let word_start = prefix
-                                            .rfind(|c: char| {
-                                                !c.is_alphanumeric() && c != '_' && c != '.'
-                                            })
-                                            .map(|i| i + 1)
-                                            .unwrap_or(0);
-                                        let current_word = &prefix[word_start..];
-
-                                        if !current_word.is_empty() {
-                                            let mut is_cycling = false;
-                                            if !autocomplete_matches.is_empty()
-                                                && current_word
-                                                    == autocomplete_matches[autocomplete_index]
-                                            {
-                                                is_cycling = true;
-                                            }
-
-                                            if is_cycling {
-                                                autocomplete_index = (autocomplete_index + 1)
-                                                    % autocomplete_matches.len();
-                                            } else {
-                                                autocomplete_original_word =
-                                                    current_word.to_string();
-                                                let mut matches: Vec<String> = dictionary
-                                                    .iter()
-                                                    .filter(|d| {
-                                                        d.to_lowercase().starts_with(
-                                                            &autocomplete_original_word
-                                                                .to_lowercase(),
-                                                        )
-                                                    })
-                                                    .cloned()
-                                                    .collect();
-                                                let target_db =
-                                                    &tabs[active_tab_index].target_database;
-                                                if !target_db.is_empty() {
-                                                    let target_prefix =
-                                                        format!("{}.", target_db.to_lowercase());
-                                                    let target_entities: HashSet<String> =
-                                                        if let Some(d) = meta
-                                                            .databases
-                                                            .iter()
-                                                            .find(|d| d.name == *target_db)
-                                                        {
-                                                            let mut set = HashSet::new();
-                                                            set.insert(d.name.to_lowercase());
-                                                            for t in &d.tables {
-                                                                set.insert(t.name.to_lowercase());
-                                                                set.insert(
-                                                                    t.display_name().to_lowercase(),
-                                                                );
-                                                            }
-                                                            for v in &d.views {
-                                                                set.insert(v.name.to_lowercase());
-                                                                set.insert(
-                                                                    v.display_name().to_lowercase(),
-                                                                );
-                                                            }
-                                                            set
-                                                        } else {
-                                                            HashSet::new()
-                                                        };
-
-                                                    matches.sort_by(|a, b| {
-                                                        let a_low = a.to_lowercase();
-                                                        let b_low = b.to_lowercase();
-                                                        let a_score = if a_low
-                                                            .starts_with(&target_prefix)
-                                                            || target_entities.contains(&a_low)
-                                                        {
-                                                            0
-                                                        } else {
-                                                            1
-                                                        };
-                                                        let b_score = if b_low
-                                                            .starts_with(&target_prefix)
-                                                            || target_entities.contains(&b_low)
-                                                        {
-                                                            0
-                                                        } else {
-                                                            1
-                                                        };
-                                                        a_score
-                                                            .cmp(&b_score)
-                                                            .then_with(|| a.len().cmp(&b.len()))
-                                                            .then_with(|| a.cmp(b))
-                                                    });
-                                                }
-                                                autocomplete_matches = matches;
-                                                autocomplete_index = 0;
-                                            }
-
-                                            if !autocomplete_matches.is_empty() {
-                                                let match_str =
-                                                    &autocomplete_matches[autocomplete_index];
-                                                for _ in 0..current_word.chars().count() {
-                                                    tabs[active_tab_index].textarea.delete_char();
-                                                }
-                                                tabs[active_tab_index]
-                                                    .textarea
-                                                    .insert_str(match_str);
-                                                tabs[active_tab_index].is_dirty = true;
-                                                status_msg = format!(
-                                                    "Autocomplete: {} ({}/{})",
-                                                    match_str,
-                                                    autocomplete_index + 1,
-                                                    autocomplete_matches.len()
-                                                );
-                                            } else {
-                                                status_msg = format!(
-                                                    "No autocomplete matches for '{}'",
-                                                    autocomplete_original_word
-                                                );
-                                            }
-                                        }
-                                    }
+                                let lines: Vec<String> =
+                                    tabs[active_tab_index].textarea.lines().to_vec();
+                                let target_db = tabs[active_tab_index].target_database.clone();
+                                intellisense.update(
+                                    &lines,
+                                    cursor.0,
+                                    cursor.1,
+                                    &meta,
+                                    &duckdb_functions,
+                                    &target_db,
+                                    &pending_attachments,
+                                    &failed_attachments,
+                                    true,
+                                );
+                                if !intellisense.is_open {
+                                    status_msg = "No IntelliSense suggestions at cursor.".to_string();
                                 }
-                            } else if tabs[active_tab_index].textarea.input(key) {
-                                tabs[active_tab_index].is_dirty = true;
+                            } else if intellisense.is_open && key.code == KeyCode::Down {
+                                intellisense.select_next();
+                            } else if intellisense.is_open && key.code == KeyCode::Up {
+                                intellisense.select_prev();
+                            } else if intellisense.is_open && key.code == KeyCode::PageDown {
+                                intellisense.page_down(6);
+                            } else if intellisense.is_open && key.code == KeyCode::PageUp {
+                                intellisense.page_up(6);
+                            } else if intellisense.is_open
+                                && key.code == KeyCode::Enter
+                                && intellisense.user_navigated
+                            {
+                                if let Some(msg) = accept_intellisense_selection(
+                                    &mut tabs[active_tab_index],
+                                    &mut intellisense,
+                                ) {
+                                    status_msg = msg;
+                                }
+                            } else {
+                                if intellisense.is_open && key.code == KeyCode::Enter {
+                                    intellisense.close();
+                                }
+                                let is_edit_trigger = matches!(
+                                    key.code,
+                                    KeyCode::Char(_) | KeyCode::Backspace
+                                ) && !key.modifiers.contains(KeyModifiers::CONTROL)
+                                    && !key.modifiers.contains(KeyModifiers::ALT);
+
+                                if tabs[active_tab_index].textarea.input(key) {
+                                    tabs[active_tab_index].is_dirty = true;
+                                }
+
+                                if is_edit_trigger {
+                                    let cursor = tabs[active_tab_index].textarea.cursor();
+                                    let lines: Vec<String> =
+                                        tabs[active_tab_index].textarea.lines().to_vec();
+                                    let target_db = tabs[active_tab_index].target_database.clone();
+                                    intellisense.update(
+                                        &lines,
+                                        cursor.0,
+                                        cursor.1,
+                                        &meta,
+                                        &duckdb_functions,
+                                        &target_db,
+                                        &pending_attachments,
+                                        &failed_attachments,
+                                        false,
+                                    );
+                                } else {
+                                    intellisense.close();
+                                }
                             }
                         }
                         FocusPane::Results => {
@@ -4316,8 +4380,6 @@ pub fn run_ide_loop_with_deferred_workspace(
                         },
                     );
                     meta = loaded_meta;
-                    dictionary = meta.dictionary.clone();
-                    autocomplete_matches.clear();
                     explorer_items = built_items;
                 }
                 if let Some(sel) = prev_selected {
