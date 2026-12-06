@@ -3281,6 +3281,21 @@ lazy_by_default = false
     assert_eq!(selected_catalog_for_explorer_node(&nodes, tbl_idx).as_deref(), Some("lake_a"));
     assert_eq!(selected_catalog_for_explorer_node(&nodes, col_idx).as_deref(), Some("lake_a"));
 
+    // 4. Verify Expand All / Collapse All helpers for Database & Project modes
+    collapse_all_explorer_nodes(&mut exp_groups, &mut exp_tables);
+    assert!(exp_groups.is_empty() && exp_tables.is_empty());
+    expand_all_explorer_groups(&meta, true, &mut exp_groups);
+    assert!(exp_groups.contains("db:lake_a") && exp_groups.contains("lake_a:Tables"));
+    assert!(exp_groups.contains("db:lake_b") && exp_groups.contains("lake_b:Tables"));
+    assert!(!exp_groups.contains("Secrets & Cloud Buckets"), "Expand All must not trigger S3 glob scans");
+
+    let mut proj_groups = HashSet::new();
+    expand_all_project_groups(&mut proj_groups);
+    assert_eq!(proj_groups.len(), 8);
+    assert!(proj_groups.contains("proj:tables") && proj_groups.contains("proj:views"));
+    collapse_all_project_groups(&mut proj_groups);
+    assert!(proj_groups.is_empty());
+
     worker.shutdown();
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

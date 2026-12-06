@@ -663,6 +663,72 @@ pub(crate) fn rebuild_project_nodes(
     items
 }
 
+/// Expands all mounted database root nodes and their Tables/Views/Triggers/Macros/Queries groups
+/// without triggering network-heavy cloud bucket globs or unloaded DuckLake snapshot queries.
+pub(crate) fn expand_all_explorer_groups(
+    meta: &ExplorerMetadata,
+    force_multi_db: bool,
+    expanded_groups: &mut HashSet<String>,
+) {
+    if meta.databases.len() > 1 || force_multi_db {
+        for db in &meta.databases {
+            expanded_groups.insert(format!("db:{}", db.name));
+            if !db.tables.is_empty() {
+                expanded_groups.insert(format!("{}:Tables", db.name));
+            }
+            if !db.views.is_empty() {
+                expanded_groups.insert(format!("{}:Views", db.name));
+            }
+            if !db.triggers.is_empty() {
+                expanded_groups.insert(format!("{}:Triggers", db.name));
+            }
+            if db.snapshots_loaded && !db.snapshots.is_empty() {
+                expanded_groups.insert(format!("{}:Snapshots", db.name));
+            }
+        }
+        if !meta.macros.is_empty() {
+            expanded_groups.insert("Macros".to_string());
+        }
+        if !meta.queries.is_empty() {
+            expanded_groups.insert("Queries".to_string());
+        }
+    } else {
+        for g in ["Tables", "Views", "Triggers", "Macros", "Queries"] {
+            expanded_groups.insert(g.to_string());
+        }
+    }
+}
+
+/// Collapses all expanded database groups and expanded table/view column trees in Explorer.
+pub(crate) fn collapse_all_explorer_nodes(
+    expanded_groups: &mut HashSet<String>,
+    expanded_tables: &mut HashSet<String>,
+) {
+    expanded_groups.clear();
+    expanded_tables.clear();
+}
+
+/// Expands all canonical project category folders in Project Explorer mode (`F4`).
+pub(crate) fn expand_all_project_groups(expanded_project_groups: &mut HashSet<String>) {
+    for g in [
+        "proj:schemas",
+        "proj:sequences",
+        "proj:tables",
+        "proj:views",
+        "proj:macros",
+        "proj:triggers",
+        "proj:queries",
+        "proj:seeds",
+    ] {
+        expanded_project_groups.insert(g.to_string());
+    }
+}
+
+/// Collapses all project category folders in Project Explorer mode (`F4`).
+pub(crate) fn collapse_all_project_groups(expanded_project_groups: &mut HashSet<String>) {
+    expanded_project_groups.clear();
+}
+
 /// Resolves the database/catalog alias that owns the Explorer node at `selected` (for scoped `r` refresh).
 /// Walks upward from `Column` nodes to their enclosing `Table` / `View` node.
 pub(crate) fn selected_catalog_for_explorer_node(

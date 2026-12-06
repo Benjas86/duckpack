@@ -15,9 +15,11 @@ pub use editor::{
 };
 pub(crate) use explorer::{
     ExplorerColumnCache, ExplorerMode, NodeType, PendingAttachState, PendingWorkspaceNode,
-    compute_ide_diff_for_catalog, db_icon, get_git_branch_and_status, insert_failed_workspace_nodes,
-    insert_pending_workspace_nodes, rebuild_explorer_nodes_with_mode, rebuild_project_nodes,
-    render_explorer_node_line, selected_catalog_for_explorer_node,
+    collapse_all_explorer_nodes, collapse_all_project_groups, compute_ide_diff_for_catalog,
+    db_icon, expand_all_explorer_groups, expand_all_project_groups, get_git_branch_and_status,
+    insert_failed_workspace_nodes, insert_pending_workspace_nodes,
+    rebuild_explorer_nodes_with_mode, rebuild_project_nodes, render_explorer_node_line,
+    selected_catalog_for_explorer_node,
 };
 #[cfg(test)]
 pub(crate) use explorer::{
@@ -927,6 +929,9 @@ pub fn run_ide_loop_with_deferred_workspace(
 
     let mut current_editor_rect = Rect::default();
     let mut current_explorer_rect = Rect::default();
+    let mut current_explorer_expand_rect = Rect::default();
+    let mut current_explorer_collapse_rect = Rect::default();
+    let mut current_explorer_list_rect = Rect::default();
     let mut current_tabs_rect = Rect::default();
     let mut current_results_rect = Rect::default();
     let mut current_status_rect = Rect::default();
@@ -1458,20 +1463,75 @@ pub fn run_ide_loop_with_deferred_workspace(
                 }
             };
 
-            let explorer_list = List::new(list_items)
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(explorer_title)
-                        .border_style(explorer_border_style),
-                )
-                .highlight_style(
-                    Style::default()
-                        .bg(Color::DarkGray)
-                        .add_modifier(Modifier::BOLD),
-                );
-            f.render_stateful_widget(explorer_list, chunks[0], &mut explorer_state);
+            let explorer_block = Block::default()
+                .borders(Borders::ALL)
+                .title(explorer_title)
+                .border_style(explorer_border_style);
+            let explorer_inner = explorer_block.inner(chunks[0]);
+            f.render_widget(explorer_block, chunks[0]);
             current_explorer_rect = chunks[0];
+
+            let exp_inner_chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(1)])
+                .split(explorer_inner);
+            let toolbar_area = exp_inner_chunks[0];
+            let list_area = exp_inner_chunks[1];
+            current_explorer_list_rect = list_area;
+
+            let toolbar_btns = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Percentage(50),
+                    Constraint::Length(1),
+                    Constraint::Percentage(50),
+                ])
+                .split(toolbar_area);
+            current_explorer_expand_rect = toolbar_btns[0];
+            current_explorer_collapse_rect = toolbar_btns[2];
+
+            let expand_label = if toolbar_btns[0].width >= 14 {
+                "[▼ Expand (E)]"
+            } else {
+                "[▼ Exp(E)]"
+            };
+            let collapse_label = if toolbar_btns[2].width >= 16 {
+                "[▶ Collapse (C)]"
+            } else {
+                "[▶ Col(C)]"
+            };
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    expand_label,
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                )))
+                .alignment(Alignment::Center),
+                toolbar_btns[0],
+            );
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "│",
+                    Style::default().fg(Color::DarkGray),
+                ))),
+                toolbar_btns[1],
+            );
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    collapse_label,
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )))
+                .alignment(Alignment::Center),
+                toolbar_btns[2],
+            );
+
+            let explorer_list = List::new(list_items).highlight_style(
+                Style::default()
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            );
+            f.render_stateful_widget(explorer_list, list_area, &mut explorer_state);
 
             // Tabs Pane
             let tab_titles: Vec<Line> = tabs
@@ -1873,6 +1933,8 @@ pub fn run_ide_loop_with_deferred_workspace(
         let mut close_tab = false;
         let mut trigger_explorer_action = false;
         let mut trigger_explorer_refresh = false;
+        let mut trigger_expand_all = false;
+        let mut trigger_collapse_all = false;
         let mut trigger_pagination: Option<i32> = None;
 
         let has_connecting_workspace = pending_attachments
@@ -2052,21 +2114,32 @@ pub fn run_ide_loop_with_deferred_workspace(
                         {
                             attach_modal.reset();
                         }
-                    } else if mouse.row >= current_explorer_rect.top() + 1
-                        && mouse.row < current_explorer_rect.bottom() - 1
+                    } else if mouse.row >= current_explorer_expand_rect.top()
+                        && mouse.row < current_explorer_expand_rect.bottom()
+                        && mouse.column >= current_explorer_expand_rect.left()
+                        && mouse.column < current_explorer_expand_rect.right()
                     {
-                        if mouse.column >= current_explorer_rect.left() + 1
-                            && mouse.column < current_explorer_rect.right() - 1
-                        {
-                            let list_offset = explorer_state.offset();
-                            let clicked_idx = (mouse.row - current_explorer_rect.top() - 1)
-                                as usize
-                                + list_offset;
-                            if clicked_idx < explorer_items.len() {
-                                focus = FocusPane::Explorer;
-                                explorer_state.select(Some(clicked_idx));
-                                trigger_explorer_action = true;
-                            }
+                        focus = FocusPane::Explorer;
+                        trigger_expand_all = true;
+                    } else if mouse.row >= current_explorer_collapse_rect.top()
+                        && mouse.row < current_explorer_collapse_rect.bottom()
+                        && mouse.column >= current_explorer_collapse_rect.left()
+                        && mouse.column < current_explorer_collapse_rect.right()
+                    {
+                        focus = FocusPane::Explorer;
+                        trigger_collapse_all = true;
+                    } else if mouse.row >= current_explorer_list_rect.top()
+                        && mouse.row < current_explorer_list_rect.bottom()
+                        && mouse.column >= current_explorer_list_rect.left()
+                        && mouse.column < current_explorer_list_rect.right()
+                    {
+                        let list_offset = explorer_state.offset();
+                        let clicked_idx = (mouse.row - current_explorer_list_rect.top()) as usize
+                            + list_offset;
+                        if clicked_idx < explorer_items.len() {
+                            focus = FocusPane::Explorer;
+                            explorer_state.select(Some(clicked_idx));
+                            trigger_explorer_action = true;
                         }
                     }
 
@@ -3703,9 +3776,13 @@ pub fn run_ide_loop_with_deferred_workspace(
                                         }
                                     }
                                 }
-                            } else if key.code == KeyCode::Char('e')
-                                || key.code == KeyCode::Char('E')
+                            } else if key.code == KeyCode::Char('E') {
+                                trigger_expand_all = true;
+                            } else if key.code == KeyCode::Char('c')
+                                || key.code == KeyCode::Char('C')
                             {
+                                trigger_collapse_all = true;
+                            } else if key.code == KeyCode::Char('e') {
                                 if let Some(selected) = explorer_state.selected() {
                                     if selected < explorer_items.len() {
                                         match &explorer_items[selected].node_type {
@@ -4248,6 +4325,74 @@ pub fn run_ide_loop_with_deferred_workspace(
                 } else if !explorer_items.is_empty() {
                     explorer_state.select(Some(0));
                 }
+            }
+        }
+
+        if trigger_expand_all {
+            let prev_key = explorer_state
+                .selected()
+                .and_then(|idx| explorer_items.get(idx))
+                .map(|n| n.name.clone());
+            if explorer_mode == ExplorerMode::Project {
+                expand_all_project_groups(&mut expanded_project_groups);
+                explorer_items =
+                    rebuild_project_nodes(project_dir, &expanded_project_groups, &git_status);
+                status_msg = "Expanded all project folders.".to_string();
+            } else {
+                let force_multi = !pending_attachments.is_empty() || !failed_attachments.is_empty();
+                expand_all_explorer_groups(&meta, force_multi, &mut expanded_groups);
+                explorer_items = build_db_explorer_items(
+                    &meta,
+                    &expanded_groups,
+                    &expanded_tables,
+                    conn,
+                    is_quack,
+                    &pending_attachments,
+                    &failed_attachments,
+                    ws_spinner_frame,
+                    &mut column_cache,
+                    &refreshing_catalogs,
+                );
+                status_msg = "Expanded all catalog groups.".to_string();
+            }
+            if let Some(ref key) = prev_key {
+                if let Some(pos) = explorer_items.iter().position(|n| n.name == *key) {
+                    explorer_state.select(Some(pos));
+                } else if !explorer_items.is_empty() {
+                    explorer_state.select(Some(0));
+                }
+            } else if !explorer_items.is_empty() {
+                explorer_state.select(Some(0));
+            }
+        }
+
+        if trigger_collapse_all {
+            if explorer_mode == ExplorerMode::Project {
+                collapse_all_project_groups(&mut expanded_project_groups);
+                explorer_items =
+                    rebuild_project_nodes(project_dir, &expanded_project_groups, &git_status);
+                status_msg = "Collapsed all project folders.".to_string();
+            } else {
+                collapse_all_explorer_nodes(&mut expanded_groups, &mut expanded_tables);
+                explorer_items = build_db_explorer_items(
+                    &meta,
+                    &expanded_groups,
+                    &expanded_tables,
+                    conn,
+                    is_quack,
+                    &pending_attachments,
+                    &failed_attachments,
+                    ws_spinner_frame,
+                    &mut column_cache,
+                    &refreshing_catalogs,
+                );
+                status_msg = "Collapsed all catalogs and tables.".to_string();
+            }
+            explorer_horizontal_scroll = 0;
+            if !explorer_items.is_empty() {
+                explorer_state.select(Some(0));
+            } else {
+                explorer_state.select(None);
             }
         }
 

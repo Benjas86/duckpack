@@ -382,6 +382,7 @@ pub(crate) fn render_help_modal(f: &mut Frame, help_scroll: u16) -> u16 {
         help_row("F3 / 1", "Database Catalog view", Color::Yellow),
         help_row("F4 / 2", "Project Files view (with Git status)", Color::Yellow),
         help_row("Enter / Space", "Expand, open file, connect lazy, or retry", Color::Yellow),
+        help_row("Shift+E / c,C", "Expand all groups / Collapse all trees", Color::Yellow),
         help_row("q / s", "Query table or DuckLake snapshot", Color::Yellow),
         help_row("t", "DuckLake Time-Travel & snapshot diff", Color::Yellow),
         help_row("r / Shift+R", "Refresh selected catalog (r) or ALL (R)", Color::Yellow),

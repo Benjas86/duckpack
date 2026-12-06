@@ -69,6 +69,7 @@ duckpack explore --env staging
 | | `Ctrl+N` / `Ctrl+P` | Switch to **Next** / **Previous** tab |
 | **Explorer** | `Up` / `Down` | Navigate catalogs, groups, tables, columns, snapshots, buckets, and project files |
 | | `Enter` / `Space` | Expand/collapse folder, open SQL file, connect a `💤` lazy catalog, or retry an offline/missing-env workspace node |
+| | `Shift+E` / `c` (`C`) | **Expand All** catalog/project groups / **Collapse All** groups & expanded tables (also clickable via pinned **`[▼ Expand (E)]`** / **`[▶ Collapse (C)]`** buttons at the top of Explorer) |
 | | `a` / `n` | **Quick Add Asset Modal** (Project mode: Table, View, Macro, Trigger, Sequence, Schema, Query, Seed) |
 | | `W` / `w` | Cycle Explorer width presets (`25%` → `35%` → `50%` → `25%`) |
 | | `+` / `=` / `]` | Widen Explorer by +5% (up to 60%) |
@@ -98,7 +99,7 @@ duckpack explore --env staging
 | | `y` / `Ctrl+C` | Copy selected Results row as TSV to the system clipboard (Excel/Sheets ready) |
 | | `Ctrl+O` | **Export Results Modal:** choose **CSV**, **Parquet**, **JSON**, **NDJSON**, or **Clipboard (TSV)**, **Full Query (`COPY`)** vs **Current Page**, plus an interactive **Directory Picker** (`Ctrl+B` / `F2`) and folder presets (`Ctrl+P`) |
 | **Mouse** | Wheel / `Shift+Wheel` | Vertical and horizontal scrolling in focused pane |
-| | Click | Switch tabs, click `[+ New]` / `[❌ Close]`, toggle `[F3: DB]` / `[F4: Project]`, click `[+ Attach]` |
+| | Click | Switch tabs, click `[+ New]` / `[❌ Close]`, toggle `[F3: DB]` / `[F4: Project]`, click `[▼ Expand (E)]` / `[▶ Collapse (C)]`, click `[+ Attach]` |
 
 ---
 
