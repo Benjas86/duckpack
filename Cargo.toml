@@ -1,6 +1,6 @@
 [package]
 name = "duckpack"
-version = "0.3.6"
+version = "0.3.7"
 edition = "2024"
 
 [lib]
@@ -35,4 +35,18 @@ strsim = "0.10.0"
 tokio = { version = "1.52.3", features = ["full"] }
 toml = "1.1.3"
 tui-textarea = { version = "0.7.0", features = ["search"] }
+
+# Keep dev/test builds lean and fast without affecting release or maturin builds.
+# DuckDB's bundled C++ amalgamation accounts for ~90% of unoptimized debug binary size;
+# stripping C++ DWARF and optimizing libduckdb-sys shrinks debug/test binaries ~10x
+# and speeds up `cargo test` significantly while preserving file:line backtraces in duckpack.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.package.libduckdb-sys]
+debug = false
+opt-level = 2
 

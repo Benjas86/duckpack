@@ -6,7 +6,32 @@ use ratatui::{
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::catalog::{format_row_count, load_table_columns_for, ExplorerMetadata};
+use crate::catalog::{format_row_count, load_table_columns_for, ExplorerMetadata, TableColumnInfo};
+
+/// In-memory cache of expanded table/view columns keyed by `(db, schema, table)` (lowercase).
+/// Eliminates redundant `duckdb_columns()` + `duckdb_constraints()` round-trips on every Explorer rebuild.
+pub(crate) type ExplorerColumnCache = HashMap<(String, String, String), Vec<TableColumnInfo>>;
+
+fn cached_table_columns(
+    cache: &mut ExplorerColumnCache,
+    db: &str,
+    schema: &str,
+    table: &str,
+    conn: &Connection,
+    is_quack: bool,
+) -> Vec<TableColumnInfo> {
+    let key = (
+        db.to_ascii_lowercase(),
+        schema.to_ascii_lowercase(),
+        table.to_ascii_lowercase(),
+    );
+    if let Some(cols) = cache.get(&key) {
+        return cols.clone();
+    }
+    let cols = load_table_columns_for(db, schema, table, conn, is_quack);
+    cache.insert(key, cols.clone());
+    cols
+}
 
 /// Mode for the Explorer sidebar: live database catalog or declarative project files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +52,40 @@ pub(crate) enum ProjectCategory {
     Query,
     Seed,
     Config,
+}
+
+/// Lifecycle state for a declarative `[[attach]]` entry that has not yet mounted in Explorer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingAttachState {
+    Connecting,
+    Waiting,
+    Lazy,
+}
+
+/// Tracks a workspace attachment shown in Explorer while connecting, queued, or waiting for lazy activation.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingWorkspaceNode {
+    pub(crate) entry: crate::workspace::WorkspaceAttachment,
+    pub(crate) state: PendingAttachState,
+}
+
+const EXPLORER_SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+impl PendingWorkspaceNode {
+    pub(crate) fn explorer_display(&self, spinner_frame: usize) -> String {
+        match self.state {
+            PendingAttachState::Connecting => {
+                let frame = EXPLORER_SPINNER_FRAMES[spinner_frame % EXPLORER_SPINNER_FRAMES.len()];
+                format!("{} {} ({} — connecting...)", frame, self.entry.alias, self.entry.attach_type)
+            }
+            PendingAttachState::Waiting => {
+                format!("○ {} ({} — waiting...)", self.entry.alias, self.entry.attach_type)
+            }
+            PendingAttachState::Lazy => {
+                format!("💤 {} ({} — Enter to connect)", self.entry.alias, self.entry.attach_type)
+            }
+        }
+    }
 }
 
 /// Categorizes the type of entity currently being rendered in the Explorer tree.
@@ -54,6 +113,7 @@ pub(crate) enum NodeType {
     AddSecretAction,
     AddBucketAction,
     QuackRbacAction,
+    PendingAttachment { alias: String, attach_type: String, state: PendingAttachState },
     FailedAttachment { alias: String, is_missing_env: bool },
 }
 
@@ -287,7 +347,23 @@ pub(crate) fn render_explorer_node_line(
         .chars()
         .skip(horizontal_scroll)
         .collect::<String>();
-    Line::from(display_text)
+
+    let style = match &item.node_type {
+        NodeType::PendingAttachment { state, .. } => match state {
+            PendingAttachState::Connecting => Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            PendingAttachState::Waiting => Style::default().fg(Color::DarkGray),
+            PendingAttachState::Lazy => Style::default().fg(Color::LightBlue),
+        },
+        NodeType::FailedAttachment { is_missing_env, .. } => {
+            if *is_missing_env {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default().fg(Color::LightRed)
+            }
+        }
+        _ => return Line::from(display_text),
+    };
+    Line::from(Span::styled(display_text, style))
 }
 
 /// Generates starting DDL boilerplate for newly scaffolded project assets.
@@ -587,6 +663,124 @@ pub(crate) fn rebuild_project_nodes(
     items
 }
 
+/// Expands all mounted database root nodes and their Tables/Views/Triggers/Macros/Queries groups
+/// without triggering network-heavy cloud bucket globs or unloaded DuckLake snapshot queries.
+pub(crate) fn expand_all_explorer_groups(
+    meta: &ExplorerMetadata,
+    force_multi_db: bool,
+    expanded_groups: &mut HashSet<String>,
+) {
+    if meta.databases.len() > 1 || force_multi_db {
+        for db in &meta.databases {
+            expanded_groups.insert(format!("db:{}", db.name));
+            if !db.tables.is_empty() {
+                expanded_groups.insert(format!("{}:Tables", db.name));
+            }
+            if !db.views.is_empty() {
+                expanded_groups.insert(format!("{}:Views", db.name));
+            }
+            if !db.triggers.is_empty() {
+                expanded_groups.insert(format!("{}:Triggers", db.name));
+            }
+            if db.snapshots_loaded && !db.snapshots.is_empty() {
+                expanded_groups.insert(format!("{}:Snapshots", db.name));
+            }
+        }
+        if !meta.macros.is_empty() {
+            expanded_groups.insert("Macros".to_string());
+        }
+        if !meta.queries.is_empty() {
+            expanded_groups.insert("Queries".to_string());
+        }
+    } else {
+        for g in ["Tables", "Views", "Triggers", "Macros", "Queries"] {
+            expanded_groups.insert(g.to_string());
+        }
+    }
+}
+
+/// Collapses all expanded database groups and expanded table/view column trees in Explorer.
+pub(crate) fn collapse_all_explorer_nodes(
+    expanded_groups: &mut HashSet<String>,
+    expanded_tables: &mut HashSet<String>,
+) {
+    expanded_groups.clear();
+    expanded_tables.clear();
+}
+
+/// Expands all canonical project category folders in Project Explorer mode (`F4`).
+pub(crate) fn expand_all_project_groups(expanded_project_groups: &mut HashSet<String>) {
+    for g in [
+        "proj:schemas",
+        "proj:sequences",
+        "proj:tables",
+        "proj:views",
+        "proj:macros",
+        "proj:triggers",
+        "proj:queries",
+        "proj:seeds",
+    ] {
+        expanded_project_groups.insert(g.to_string());
+    }
+}
+
+/// Collapses all project category folders in Project Explorer mode (`F4`).
+pub(crate) fn collapse_all_project_groups(expanded_project_groups: &mut HashSet<String>) {
+    expanded_project_groups.clear();
+}
+
+/// Resolves the database/catalog alias that owns the Explorer node at `selected` (for scoped `r` refresh).
+/// Walks upward from `Column` nodes to their enclosing `Table` / `View` node.
+pub(crate) fn selected_catalog_for_explorer_node(
+    items: &[ExplorerNode],
+    selected: usize,
+) -> Option<String> {
+    let node = items.get(selected)?;
+    match &node.node_type {
+        NodeType::Database { .. } => Some(
+            node.name
+                .strip_prefix("db:")
+                .unwrap_or(&node.name)
+                .to_string(),
+        ),
+        NodeType::Table { database, .. }
+        | NodeType::View { database, .. }
+        | NodeType::Trigger { database, .. } => database.clone(),
+        NodeType::Snapshot { database, .. } => Some(database.clone()),
+        NodeType::Group => {
+            for suffix in [":Tables", ":Views", ":Triggers", ":Snapshots", ":Snapshots:empty", ":Snapshots:loading"] {
+                if let Some(db) = node.name.strip_suffix(suffix) {
+                    if !db.is_empty() {
+                        return Some(db.to_string());
+                    }
+                }
+            }
+            None
+        }
+        NodeType::Column { .. } => {
+            for prev in items[..selected].iter().rev() {
+                match &prev.node_type {
+                    NodeType::Table { database, .. } | NodeType::View { database, .. } => {
+                        return database.clone();
+                    }
+                    NodeType::Database { .. } => {
+                        return Some(
+                            prev.name
+                                .strip_prefix("db:")
+                                .unwrap_or(&prev.name)
+                                .to_string(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn rebuild_explorer_nodes(
     meta: &ExplorerMetadata,
     expanded_groups: &HashSet<String>,
@@ -594,9 +788,34 @@ pub(crate) fn rebuild_explorer_nodes(
     conn: &Connection,
     is_quack: bool,
 ) -> Vec<ExplorerNode> {
+    let mut cache = ExplorerColumnCache::new();
+    let empty_refreshing = HashSet::new();
+    rebuild_explorer_nodes_with_mode(
+        meta,
+        expanded_groups,
+        expanded_tables,
+        conn,
+        is_quack,
+        false,
+        &mut cache,
+        &empty_refreshing,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rebuild_explorer_nodes_with_mode(
+    meta: &ExplorerMetadata,
+    expanded_groups: &HashSet<String>,
+    expanded_tables: &HashSet<String>,
+    conn: &Connection,
+    is_quack: bool,
+    force_multi_db: bool,
+    column_cache: &mut ExplorerColumnCache,
+    refreshing_catalogs: &HashSet<String>,
+) -> Vec<ExplorerNode> {
     let mut items = Vec::new();
 
-    if meta.databases.len() > 1 {
+    if meta.databases.len() > 1 || force_multi_db {
         // Multi-database mode: render database root nodes
         for db in &meta.databases {
             let db_key = format!("db:{}", db.name);
@@ -604,6 +823,11 @@ pub(crate) fn rebuild_explorer_nodes(
             let icon = db_icon(&db.db_type);
             let active_tag = if db.is_active { " [Active]" } else { "" };
             let ro_tag = if db.readonly { " [RO]" } else { "" };
+            let refreshing_tag = if refreshing_catalogs.contains(&db.name.to_ascii_lowercase()) {
+                " [⏳ refreshing...]"
+            } else {
+                ""
+            };
             let type_tag = if db.db_type.eq_ignore_ascii_case("ducklake") {
                 if let Some(ref p) = db.path.as_ref().filter(|s| !s.trim().is_empty()) {
                     let clean_p = crate::engine::redact_connection_credentials(p.trim());
@@ -617,7 +841,10 @@ pub(crate) fn rebuild_explorer_nodes(
 
             items.push(ExplorerNode {
                 name: db_key.clone(),
-                display: format!("{} {}{}{}{}", icon, db.name, active_tag, type_tag, ro_tag),
+                display: format!(
+                    "{} {}{}{}{}{}",
+                    icon, db.name, active_tag, type_tag, ro_tag, refreshing_tag
+                ),
                 level: 0,
                 is_expandable: true,
                 is_expanded: is_db_expanded,
@@ -666,7 +893,14 @@ pub(crate) fn rebuild_explorer_nodes(
                             });
 
                             if is_tbl_expanded {
-                                let cols = load_table_columns_for(&db.name, &t.schema, &t.name, conn, is_quack);
+                                let cols = cached_table_columns(
+                                    column_cache,
+                                    &db.name,
+                                    &t.schema,
+                                    &t.name,
+                                    conn,
+                                    is_quack,
+                                );
                                 for col in cols {
                                     let display = format_column_display(
                                         "      ",
@@ -728,7 +962,14 @@ pub(crate) fn rebuild_explorer_nodes(
                             });
 
                             if is_view_expanded {
-                                let cols = load_table_columns_for(&db.name, &v.schema, &v.name, conn, is_quack);
+                                let cols = cached_table_columns(
+                                    column_cache,
+                                    &db.name,
+                                    &v.schema,
+                                    &v.name,
+                                    conn,
+                                    is_quack,
+                                );
                                 for col in cols {
                                     items.push(ExplorerNode {
                                         name: col.name.clone(),
@@ -782,9 +1023,14 @@ pub(crate) fn rebuild_explorer_nodes(
                 if db.db_type.eq_ignore_ascii_case("ducklake") || !db.snapshots.is_empty() {
                     let snap_group_key = format!("{}:Snapshots", db.name);
                     let is_snap_group_expanded = expanded_groups.contains(&snap_group_key);
+                    let snap_display = if db.snapshots_loaded {
+                        format!("  📸 Snapshots ({})", db.snapshots.len())
+                    } else {
+                        "  📸 Snapshots (Enter to load)".to_string()
+                    };
                     items.push(ExplorerNode {
                         name: snap_group_key.clone(),
-                        display: format!("  📸 Snapshots ({})", db.snapshots.len()),
+                        display: snap_display,
                         level: 1,
                         is_expandable: true,
                         is_expanded: is_snap_group_expanded,
@@ -792,7 +1038,16 @@ pub(crate) fn rebuild_explorer_nodes(
                     });
 
                     if is_snap_group_expanded {
-                        if db.snapshots.is_empty() {
+                        if !db.snapshots_loaded {
+                            items.push(ExplorerNode {
+                                name: format!("{}:Snapshots:loading", db.name),
+                                display: "    └─ ⏳ Loading snapshots...".to_string(),
+                                level: 2,
+                                is_expandable: false,
+                                is_expanded: false,
+                                node_type: NodeType::Group,
+                            });
+                        } else if db.snapshots.is_empty() {
                             items.push(ExplorerNode {
                                 name: format!("{}:Snapshots:empty", db.name),
                                 display: "    └─ (no snapshots found)".to_string(),
@@ -858,7 +1113,14 @@ pub(crate) fn rebuild_explorer_nodes(
                         },
                     });
                     if is_tbl_expanded {
-                        let cols = load_table_columns_for(&meta.active_database, "main", t, conn, is_quack);
+                        let cols = cached_table_columns(
+                            column_cache,
+                            &meta.active_database,
+                            "main",
+                            t,
+                            conn,
+                            is_quack,
+                        );
                         for col in cols {
                             let display = format_column_display(
                                 "    ",
@@ -915,7 +1177,14 @@ pub(crate) fn rebuild_explorer_nodes(
                         },
                     });
                     if is_view_expanded {
-                        let cols = load_table_columns_for(&meta.active_database, "main", v, conn, is_quack);
+                        let cols = cached_table_columns(
+                            column_cache,
+                            &meta.active_database,
+                            "main",
+                            v,
+                            conn,
+                            is_quack,
+                        );
                         for col in cols {
                             items.push(ExplorerNode {
                                 name: col.name.clone(),
@@ -972,16 +1241,35 @@ pub(crate) fn rebuild_explorer_nodes(
             || !meta.snapshots.is_empty();
         if is_single_ducklake {
             let is_expanded = expanded_groups.contains("Snapshots");
+            let snaps_loaded = meta
+                .databases
+                .first()
+                .map(|d| d.snapshots_loaded)
+                .unwrap_or(true);
+            let snap_display = if snaps_loaded {
+                format!("📸 Snapshots ({})", meta.snapshots.len())
+            } else {
+                "📸 Snapshots (Enter to load)".to_string()
+            };
             items.push(ExplorerNode {
                 name: "Snapshots".to_string(),
-                display: format!("📸 Snapshots ({})", meta.snapshots.len()),
+                display: snap_display,
                 level: 0,
                 is_expandable: true,
                 is_expanded,
                 node_type: NodeType::Group,
             });
             if is_expanded {
-                if meta.snapshots.is_empty() {
+                if !snaps_loaded {
+                    items.push(ExplorerNode {
+                        name: "Snapshots:loading".to_string(),
+                        display: "  └─ ⏳ Loading snapshots...".to_string(),
+                        level: 1,
+                        is_expandable: false,
+                        is_expanded: false,
+                        node_type: NodeType::Group,
+                    });
+                } else if meta.snapshots.is_empty() {
                     items.push(ExplorerNode {
                         name: "Snapshots:empty".to_string(),
                         display: "  └─ (no snapshots found)".to_string(),
@@ -1185,6 +1473,48 @@ pub(crate) fn rebuild_explorer_nodes(
     }
 
     items
+}
+
+/// Inserts connecting, queued, and lazy workspace attachment placeholder nodes into the Explorer tree
+/// directly after mounted databases so users can watch catalogs stream in live or press `Enter` on lazy ones.
+pub(crate) fn insert_pending_workspace_nodes(
+    items: &mut Vec<ExplorerNode>,
+    pending: &[PendingWorkspaceNode],
+    spinner_frame: usize,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let insert_pos = items
+        .iter()
+        .position(|n| {
+            matches!(
+                n.node_type,
+                NodeType::FailedAttachment { .. } | NodeType::QuackRbacAction
+            ) || (n.level == 0
+                && matches!(
+                    n.name.as_str(),
+                    "Macros" | "Queries" | "Secrets & Cloud Buckets"
+                ))
+        })
+        .unwrap_or(items.len());
+
+    let mut placeholder_nodes = Vec::with_capacity(pending.len());
+    for p in pending {
+        placeholder_nodes.push(ExplorerNode {
+            name: p.entry.alias.clone(),
+            display: p.explorer_display(spinner_frame),
+            level: 0,
+            is_expandable: false,
+            is_expanded: false,
+            node_type: NodeType::PendingAttachment {
+                alias: p.entry.alias.clone(),
+                attach_type: p.entry.attach_type.clone(),
+                state: p.state,
+            },
+        });
+    }
+    items.splice(insert_pos..insert_pos, placeholder_nodes);
 }
 
 /// Inserts offline or missing-env workspace attachment placeholder nodes into the Explorer tree

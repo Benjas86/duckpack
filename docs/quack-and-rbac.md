@@ -134,7 +134,7 @@ When a Quack server hosts a **DuckLake metadata catalog**, both DuckLake DDL (`C
 Enable `ducklake_mode = true` under `[quack_auth]` to separate DuckLake schema DDL from data DML cleanly:
 
 - **`admin`**: Full access to all DuckLake metadata tables and `_duckpack_auth`.
-- **`writer`**: Allowed data & snapshot DML (`ducklake_snapshot`, `ducklake_snapshot_changes`, `ducklake_data_file`, `ducklake_delete_file`, `ducklake_files_scheduled_for_deletion`, `ducklake_file_column_stats`, `ducklake_file_variant_stats`, `ducklake_file_partition_value`, `ducklake_table_stats`, `ducklake_table_column_stats`, `ducklake_inlined_data_tables`, `ducklake_inlined_data_*`, `ducklake_inlined_delete_*`, including automatic inlined-table creation) and `SELECT` on all metadata tables — **blocked** from mutating catalog DDL metadata tables (`ducklake_schema`, `ducklake_schema_versions`, `ducklake_table`, `ducklake_column`, `ducklake_column_mapping`, `ducklake_name_mapping`, `ducklake_view`, `ducklake_metadata`, `ducklake_partition_*`, `ducklake_sort_*`, `ducklake_macro*`, `ducklake_tag`, `ducklake_column_tag`).
+- **`writer`**: Allowed data, snapshot, and data-file-mapping DML (`ducklake_snapshot`, `ducklake_snapshot_changes`, `ducklake_data_file`, `ducklake_delete_file`, `ducklake_files_scheduled_for_deletion`, `ducklake_column_mapping`, `ducklake_name_mapping` — used by `CALL ducklake_add_data_files(...)` on first external Parquet registration — `ducklake_file_column_stats`, `ducklake_file_variant_stats`, `ducklake_file_partition_value`, `ducklake_table_stats`, `ducklake_table_column_stats`, `ducklake_inlined_data_tables`, `ducklake_inlined_data_*`, `ducklake_inlined_delete_*`, including automatic inlined-table creation) and `SELECT` on all metadata tables — **blocked** from mutating catalog DDL metadata tables (`ducklake_schema`, `ducklake_schema_versions`, `ducklake_table`, `ducklake_column`, `ducklake_view`, `ducklake_metadata`, `ducklake_partition_*`, `ducklake_sort_*`, `ducklake_macro*`, `ducklake_tag`, `ducklake_column_tag`).
 - **`reader`**: Strictly read-only (zero snapshot commits). Pair with read-only S3/R2 IAM credentials on the client for full object-storage defense-in-depth.
 
 Attach per-role DuckLake-on-Quack clients using DuckLake's native typed `META_*` parameters (automatically emitted by DuckPack's `[[attach]]` and `Ctrl+A`):
@@ -152,7 +152,7 @@ ATTACH 'ducklake:quack:sales-meta.internal:9494' AS sales_writer (
 
 Running `duckpack apply --env prod --auto-approve`:
 1. Hashes each resolved token with **SHA-256** locally (cleartext tokens never reach the server).
-2. Harvests each user's live server-salted `client_id_hash` from the running Quack server and binds the deploying master session as `admin`.
+2. Harvests each user's live server-salted `client_id_hash` from the running Quack server via an **admin-observed temporary `ATTACH` + `quack_connection_id()` + admin `quack_active_connections()` lookup** (so live `--rbac-only` hot-syncs harvest exact salted hashes for `writer`, `reader`, and newly added users even while `_duckpack_quack_authorize` is already enforcing — and **fails closed** rather than writing broken raw `sha256` fallbacks if harvesting fails) and binds the deploying master session as `admin`.
 3. Commits `_duckpack_auth` tables and hardened authorization macros **before** enabling `SET GLOBAL quack_authentication_function` and `SET GLOBAL quack_authorization_function`.
 
 You can attach multiple role aliases side by side in the same DuckDB / DuckPack session using per-alias token-bound credentials:
@@ -169,7 +169,7 @@ ATTACH 'quack:localhost:9494' AS q_reader (TOKEN '<reader_token>', CLIENT_ID '<r
 Press **`Ctrl+U`** (or select **`🛡️ Quack RBAC & Sessions (Ctrl+U)`** in Explorer) to open the RBAC control panel:
 
 - **Admin-Only Enforcement:** The Quack server enforces RBAC inspection via `_duckpack_quack_authorize` — non-admin roles (`reader` / `writer`) cannot query `quack_active_connections()`, inspect `_duckpack_auth.quack_users`, or perform break-glass actions. If opened with non-admin credentials, `Ctrl+U` displays a locked **`ADMIN ONLY`** notice with all mutating controls disabled.
-- **Multi-Server Target Switching (`←` / `→` or `[` / `]`):** Cycle across all directly attached Quack servers **and** DuckLake-on-Quack catalogs (connecting lazily on demand to each DuckLake's underlying Quack server without cluttering Explorer).
+- **Multi-Server Target Switching (`←` / `→`, `[` / `]`, or `/`):** Cycle across all directly attached Quack servers **and** DuckLake-on-Quack catalogs (connecting lazily on demand to each DuckLake's underlying Quack server without cluttering Explorer). Credentials resolve cleanly in order: `admin_token_env` → `token_env` → ephemeral in-memory session token from ad-hoc `Ctrl+A` attaches → `QUACK_TOKEN`.
 - **Self-Lockout Protection:** Your active control session is tagged **`(you)`** in Tab 1, and your active login is tagged **`current login (protected)`** in Tab 2 alongside **`__duckpack_master`** (`★ master env`, `protected break-glass`). You cannot cancel, revoke, disable, or demote your own active session/login or the server's master break-glass entry.
 - **Tab 1 — Live Sessions (`quack_active_connections()`):**
   - `c`: Cancel an active query via client-side `quack_cancel(catalog, connection_id)`

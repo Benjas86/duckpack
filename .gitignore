@@ -24,3 +24,4 @@ debug_query.txt
 /tests/fixtures/
 dist/
 GLOSSARY.md
+scripts/clean_target.sh

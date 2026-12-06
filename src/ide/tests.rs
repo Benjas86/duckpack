@@ -1373,6 +1373,8 @@ fn test_explorer_nodes_secrets_and_cloud_buckets() {
         snapshots: vec![],
         queries: vec![],
         dictionary: vec![],
+        columns: vec![],
+        foreign_keys: vec![],
         secrets: vec![("my_s3_secret".to_string(), "s3".to_string())],
         cloud_buckets: vec!["s3://analytics-lake".to_string()],
     };
@@ -1458,6 +1460,7 @@ fn test_database_picker_modal_state() {
             views: vec![],
             triggers: vec![],
             snapshots: vec![],
+            snapshots_loaded: true,
         },
         crate::catalog::DatabaseInfo {
             name: "analytics_db".to_string(),
@@ -1469,6 +1472,7 @@ fn test_database_picker_modal_state() {
             views: vec![],
             triggers: vec![],
             snapshots: vec![],
+            snapshots_loaded: true,
         },
         crate::catalog::DatabaseInfo {
             name: "mssql_db".to_string(),
@@ -1480,6 +1484,7 @@ fn test_database_picker_modal_state() {
             views: vec![],
             triggers: vec![],
             snapshots: vec![],
+            snapshots_loaded: true,
         },
     ];
 
@@ -2112,6 +2117,7 @@ fn test_ducklake_snapshots_explorer_and_time_travel_modal() {
         views: vec![],
         triggers: vec![],
         snapshots: snaps.clone(),
+        snapshots_loaded: true,
     };
 
     let mem_info = crate::catalog::DatabaseInfo {
@@ -2124,6 +2130,7 @@ fn test_ducklake_snapshots_explorer_and_time_travel_modal() {
         views: vec![],
         triggers: vec![],
         snapshots: vec![],
+        snapshots_loaded: true,
     };
 
     let meta = ExplorerMetadata {
@@ -2139,6 +2146,8 @@ fn test_ducklake_snapshots_explorer_and_time_travel_modal() {
         snapshots: vec![],
         queries: vec![],
         dictionary: vec![],
+        columns: vec![],
+        foreign_keys: vec![],
         secrets: vec![],
         cloud_buckets: vec![],
     };
@@ -2483,4 +2492,1499 @@ fn test_loading_spinner_formatting_layout_and_duckdb_interrupt() {
         err_msg.contains("INTERRUPT Error") || err_msg.contains("Interrupted"),
         "Unexpected interrupt error message: {err_msg}"
     );
+
+    // 4. Verify [y/N] cancel-confirmation key state transitions
+    assert_eq!(handle_cancel_confirm_key(KeyCode::Char('y')), CancelConfirmAction::ConfirmCancel);
+    assert_eq!(handle_cancel_confirm_key(KeyCode::Char('Y')), CancelConfirmAction::ConfirmCancel);
+    assert_eq!(handle_cancel_confirm_key(KeyCode::Enter), CancelConfirmAction::ConfirmCancel);
+    assert_eq!(handle_cancel_confirm_key(KeyCode::Char('n')), CancelConfirmAction::KeepRunning);
+    assert_eq!(handle_cancel_confirm_key(KeyCode::Char('N')), CancelConfirmAction::KeepRunning);
+    assert_eq!(handle_cancel_confirm_key(KeyCode::Esc), CancelConfirmAction::KeepRunning);
+    assert_eq!(handle_cancel_confirm_key(KeyCode::Char('x')), CancelConfirmAction::Ignore);
+
+    // 5. Verify background query eligibility guard (allows SELECT/DML; blocks TEMP/USE/SET)
+    let bg_conn_primary = Connection::open_in_memory().unwrap();
+    bg_conn_primary
+        .execute_batch("CREATE TABLE items (id INT, label VARCHAR); INSERT INTO items VALUES (1, 'a'), (2, 'b');")
+        .unwrap();
+    assert!(execution::can_run_query_in_background(&bg_conn_primary, "SELECT * FROM items;"));
+    assert!(!execution::can_run_query_in_background(&bg_conn_primary, "CREATE TEMP TABLE t1 (id INT);"));
+    assert!(!execution::can_run_query_in_background(&bg_conn_primary, "USE memory;"));
+    assert!(!execution::can_run_query_in_background(&bg_conn_primary, "SET threads = 2;"));
+
+    // 6. Verify real background query execution on conn.try_clone() + cancellation via InterruptHandle
+    let cloned = bg_conn_primary.try_clone().expect("try_clone should succeed");
+    let temp_dir = std::env::temp_dir().join(format!(
+        "dp_bg_query_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let req = execution::BackgroundQueryRequest {
+        tab_index: 0,
+        query_to_execute: "SELECT id, label FROM items ORDER BY id;".to_string(),
+        target_database: String::new(),
+        active_tab_is_quack: false,
+        remote_quack_alias: None,
+        pagination_limit: 100,
+        pagination_offset: 0,
+        queries_dir: temp_dir.clone(),
+        db_path: ":memory:".to_string(),
+        is_quack: false,
+        is_remote_db: false,
+        quack_disable_ssl: false,
+    };
+    let outcome = execution::execute_background_query(cloned, req);
+    assert_eq!(outcome.column_names, vec!["id", "label"]);
+    assert_eq!(outcome.query_results.len(), 2);
+    assert!(outcome.status_msg.contains("Returned 2 rows"), "got: {}", outcome.status_msg);
+
+    // Verify background heavy query cancellation via InterruptHandle returns clean cancel status
+    let cloned_heavy = bg_conn_primary.try_clone().expect("try_clone heavy");
+    let bg_interrupt = cloned_heavy.interrupt_handle();
+    let stopper2 = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        bg_interrupt.interrupt();
+    });
+    let heavy_req = execution::BackgroundQueryRequest {
+        tab_index: 0,
+        query_to_execute: "SELECT count(*) FROM range(50000000) a, range(100) b;".to_string(),
+        target_database: String::new(),
+        active_tab_is_quack: false,
+        remote_quack_alias: None,
+        pagination_limit: 0,
+        pagination_offset: 0,
+        queries_dir: temp_dir.clone(),
+        db_path: ":memory:".to_string(),
+        is_quack: false,
+        is_remote_db: false,
+        quack_disable_ssl: false,
+    };
+    let heavy_outcome = execution::execute_background_query(cloned_heavy, heavy_req);
+    let _ = stopper2.join();
+    assert_eq!(heavy_outcome.status_msg, "Query cancelled by user.");
+
+    // Once a session TEMP table exists on primary conn, background execution safely yields to primary conn
+    bg_conn_primary.execute_batch("CREATE TEMP TABLE session_tmp (x INT);").unwrap();
+    assert!(!execution::can_run_query_in_background(&bg_conn_primary, "SELECT * FROM session_tmp;"));
+
+    // 7. Verify render_results_loading_pane renders ONLY inside results area without panicking
+    let backend = ratatui::backend::TestBackend::new(100, 30);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    let res_area = Rect::new(25, 16, 75, 10);
+    terminal
+        .draw(|f| {
+            render_results_loading_pane(
+                f,
+                res_area,
+                "Running query",
+                Duration::from_millis(4200),
+                3,
+                true,
+                false,
+                false,
+                None,
+            );
+        })
+        .unwrap();
+    terminal
+        .draw(|f| {
+            render_results_loading_pane(
+                f,
+                res_area,
+                "Running query",
+                Duration::from_millis(4200),
+                3,
+                true,
+                true,
+                false,
+                Some("Tab 1"),
+            );
+        })
+        .unwrap();
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_export_modal_formats_directory_picker_and_page_plus_copy_exports() {
+    use ratatui::crossterm::event::KeyEvent;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "dp_export_modal_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let queries_dir = temp_dir.join("queries");
+    let sub_out = temp_dir.join("exports_sub");
+    std::fs::create_dir_all(&queries_dir).unwrap();
+    std::fs::create_dir_all(&sub_out).unwrap();
+
+    // 1. Modal opens with CSV + FullQuery by default, cycling format updates filename extension
+    let mut modal = ExportModalState::new();
+    modal.open(&queries_dir, &temp_dir, 2, true);
+    assert!(modal.is_open);
+    assert_eq!(modal.format, ExportFormat::Csv);
+    assert_eq!(modal.scope, ExportScope::FullQuery);
+    assert!(modal.filename.ends_with(".csv"));
+
+    // Cycle to Parquet -> extension auto-updates to .parquet
+    modal.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(modal.format, ExportFormat::Parquet);
+    assert!(modal.filename.ends_with(".parquet"));
+
+    // Open interactive directory browser (Ctrl+B), navigate to parent -> enter exports_sub -> Space selects it!
+    modal.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    assert!(modal.browsing_dir);
+    modal.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    let sub_idx = modal
+        .browse_entries
+        .iter()
+        .position(|(lbl, _)| lbl.contains("exports_sub"))
+        .expect("exports_sub should appear in directory picker");
+    modal.browse_state.select(Some(sub_idx));
+    modal.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    modal.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(!modal.browsing_dir);
+    assert!(modal.directory.ends_with("exports_sub"));
+
+    // Render both modal views headlessly to ensure zero layout panics
+    let backend = ratatui::backend::TestBackend::new(110, 32);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| modal.render(f)).unwrap();
+    modal.enter_directory_browser();
+    terminal.draw(|f| modal.render(f)).unwrap();
+    modal.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!modal.browsing_dir);
+
+    // Pressing Enter produces an ExportRequest pointing inside exports_sub/*.parquet
+    let req = modal
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .expect("Enter should return ExportRequest");
+    assert_eq!(req.format, ExportFormat::Parquet);
+    assert_eq!(req.scope, ExportScope::FullQuery);
+    let out_p = req.output_path.unwrap();
+    assert!(out_p.starts_with(&sub_out));
+    assert!(out_p.to_string_lossy().ends_with(".parquet"));
+
+    // 2. Test Current Page exports across CSV, JSON, NDJSON, Parquet, and TSV formatting
+    let cols = vec!["id".to_string(), "note".to_string()];
+    let rows = vec![
+        vec!["1".to_string(), "hello, \"world\"".to_string()],
+        vec!["2".to_string(), "NULL".to_string()],
+    ];
+
+    let csv_path = sub_out.join("page.csv");
+    assert_eq!(
+        write_current_page_export(&cols, &rows, &csv_path, ExportFormat::Csv).unwrap(),
+        2
+    );
+    let csv_txt = std::fs::read_to_string(&csv_path).unwrap();
+    assert!(csv_txt.contains("id,note\n1,\"hello, \"\"world\"\"\"\n2,NULL\n"));
+
+    let json_path = sub_out.join("page.json");
+    write_current_page_export(&cols, &rows, &json_path, ExportFormat::Json).unwrap();
+    let json_txt = std::fs::read_to_string(&json_path).unwrap();
+    assert!(json_txt.contains("\"note\": \"hello, \\\"world\\\"\"") && json_txt.contains("\"note\": null"));
+
+    let ndjson_path = sub_out.join("page.jsonl");
+    write_current_page_export(&cols, &rows, &ndjson_path, ExportFormat::Ndjson).unwrap();
+    let ndjson_lines: Vec<_> = std::fs::read_to_string(&ndjson_path).unwrap().lines().map(|s| s.to_string()).collect();
+    assert_eq!(ndjson_lines.len(), 2);
+
+    let pq_path = sub_out.join("page.parquet");
+    let pq_copy_sql =
+        build_copy_export_sql("SELECT * FROM sales ORDER BY id;", &pq_path, ExportFormat::Parquet)
+            .unwrap();
+    assert!(pq_copy_sql.contains("FORMAT PARQUET"));
+    let json_copy_sql =
+        build_copy_export_sql("SELECT * FROM sales;", &json_path, ExportFormat::Json).unwrap();
+    assert!(json_copy_sql.contains("FORMAT JSON, ARRAY true"));
+    let ndjson_copy_sql =
+        build_copy_export_sql("SELECT * FROM sales;", &ndjson_path, ExportFormat::Ndjson).unwrap();
+    assert!(ndjson_copy_sql.contains("(FORMAT JSON);"));
+
+    let tsv = format_results_as_tsv(&cols, &rows);
+    assert!(tsv.starts_with("id\tnote\n1\thello, \"world\"\n"));
+    assert_eq!(format_row_as_tsv(&rows[0]), "1\thello, \"world\"");
+
+    // 3. Test full-query COPY background export end-to-end (preserving existing results!)
+    let verify_conn = Connection::open_in_memory().unwrap();
+    verify_conn
+        .execute_batch("CREATE TABLE sales (id INT, amt DOUBLE); INSERT INTO sales VALUES (1, 10.5), (2, 20.0), (3, 30.25);")
+        .unwrap();
+    let full_csv = sub_out.join("full_sales.csv");
+    let copy_sql =
+        build_copy_export_sql("SELECT * FROM sales ORDER BY id;", &full_csv, ExportFormat::Csv)
+            .unwrap();
+    let bg_conn = verify_conn.try_clone().unwrap();
+    let outcome = execution::execute_background_copy_export(
+        bg_conn,
+        0,
+        String::new(),
+        false,
+        copy_sql,
+        full_csv.clone(),
+        "CSV",
+        false,
+    );
+    assert!(outcome.preserve_results);
+    assert!(
+        outcome.status_msg.contains("Exported full query (CSV)"),
+        "got: {}",
+        outcome.status_msg
+    );
+    let exported_csv = std::fs::read_to_string(&full_csv).unwrap();
+    assert!(exported_csv.contains("id,amt\n1,10.5\n2,20.0\n3,30.25\n") || exported_csv.contains("1,10.5"));
+
+    // Also verify Parquet page export end-to-end when the parquet extension is available locally
+    if write_current_page_export(&cols, &rows, &pq_path, ExportFormat::Parquet).is_ok() {
+        let pq_cnt: i64 = verify_conn
+            .query_row(
+                &format!("SELECT count(*) FROM read_parquet('{}');", pq_path.display()),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pq_cnt, 2);
+    }
+
+    // Also verify redesigned Help modal renders cleanly in both 2-column wide & 1-column narrow layouts
+    let wide_backend = ratatui::backend::TestBackend::new(130, 36);
+    let mut wide_term = ratatui::Terminal::new(wide_backend).unwrap();
+    wide_term.draw(|f| {
+        let _ = render_help_modal(f, 0);
+    }).unwrap();
+    let narrow_backend = ratatui::backend::TestBackend::new(80, 22);
+    let mut narrow_term = ratatui::Terminal::new(narrow_backend).unwrap();
+    narrow_term.draw(|f| {
+        let max_s = render_help_modal(f, 0);
+        assert!(max_s > 0, "Narrow help modal should be scrollable");
+    }).unwrap();
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_deferred_async_workspace_attach_worker_and_lazy_nodes() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp_dir = std::env::temp_dir().join(format!("duckpack_async_ws_{}", ts));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    // Seed two real local DuckDB files (one eager, one lazy)
+    let eager_db = temp_dir.join("sales.duckdb");
+    let lazy_db = temp_dir.join("archive.duckdb");
+    {
+        let c1 = Connection::open(&eager_db).unwrap();
+        c1.execute_batch("CREATE TABLE orders (id INTEGER, total DOUBLE);").unwrap();
+        let c2 = Connection::open(&lazy_db).unwrap();
+        c2.execute_batch("CREATE TABLE old_orders (id INTEGER);").unwrap();
+    }
+
+    let toml_content = format!(
+        r#"[project]
+name = "async_ws_test"
+
+[[attach]]
+alias = "sales_db"
+type = "duckdb"
+path = "{}"
+default = true
+
+[[attach]]
+alias = "missing_tok"
+type = "quack"
+host = "127.0.0.1"
+port = 19999
+token_env = "DUCKPACK_UNSET_ASYNC_WS_TOKEN"
+
+[[attach]]
+alias = "archive_db"
+type = "duckdb"
+path = "{}"
+lazy = true
+"#,
+        eager_db.to_string_lossy().replace('\\', "/"),
+        lazy_db.to_string_lossy().replace('\\', "/"),
+    );
+    std::fs::write(temp_dir.join("duckpack.toml"), toml_content).unwrap();
+
+    // 1. Deferred session opener validates TOML upfront without blocking on ATTACH
+    let spec = crate::engine::TargetSpec {
+        db: ":memory:".to_string(),
+        token: None,
+        disable_ssl: false,
+        catalogs: vec![],
+        is_quack: false,
+        is_motherduck: false,
+    };
+    let opened = crate::session::open_explore_session_deferred(
+        &temp_dir,
+        None,
+        &spec,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    let plan = opened
+        .deferred_workspace
+        .expect("Deferred workspace plan should be present");
+    assert_eq!(plan.config.attachments.len(), 3);
+    assert!(!plan.config.attachments[0].lazy);
+    assert!(plan.config.attachments[2].lazy);
+
+    // Confirm sales_db is NOT attached synchronously yet (instant boot!)
+    let initial_meta = load_explorer_metadata(&opened.conn, &temp_dir, false);
+    assert!(
+        !initial_meta.databases.iter().any(|d| d.name == "sales_db"),
+        "Deferred session must not attach catalogs before TUI opens"
+    );
+
+    // 2. Verify upfront missing-env detection & Explorer node rendering for Connecting/Waiting/Lazy
+    let missing = crate::workspace::check_missing_env_vars(
+        &plan.config.attachments[1],
+        &temp_dir,
+        None,
+    );
+    assert_eq!(missing, vec!["DUCKPACK_UNSET_ASYNC_WS_TOKEN".to_string()]);
+
+    let pending = vec![
+        PendingWorkspaceNode {
+            entry: plan.config.attachments[0].clone(),
+            state: PendingAttachState::Connecting,
+        },
+        PendingWorkspaceNode {
+            entry: plan.config.attachments[1].clone(),
+            state: PendingAttachState::Waiting,
+        },
+        PendingWorkspaceNode {
+            entry: plan.config.attachments[2].clone(),
+            state: PendingAttachState::Lazy,
+        },
+    ];
+    let mut col_cache = ExplorerColumnCache::new();
+    let empty_refreshing = HashSet::new();
+    let mut items = rebuild_explorer_nodes_with_mode(
+        &initial_meta,
+        &HashSet::new(),
+        &HashSet::new(),
+        &opened.conn,
+        false,
+        true,
+        &mut col_cache,
+        &empty_refreshing,
+    );
+    insert_pending_workspace_nodes(&mut items, &pending, 0);
+    assert!(items.iter().any(|n| {
+        matches!(
+            &n.node_type,
+            NodeType::PendingAttachment { alias, state: PendingAttachState::Connecting, .. } if alias == "sales_db"
+        ) && n.display.contains("connecting...")
+    }));
+    assert!(items.iter().any(|n| {
+        matches!(
+            &n.node_type,
+            NodeType::PendingAttachment { alias, state: PendingAttachState::Waiting, .. } if alias == "missing_tok"
+        ) && n.display.contains("waiting...")
+    }));
+    assert!(items.iter().any(|n| {
+        matches!(
+            &n.node_type,
+            NodeType::PendingAttachment { alias, state: PendingAttachState::Lazy, .. } if alias == "archive_db"
+        ) && n.display.contains("Enter to connect")
+    }));
+    // Render styled lines cleanly
+    for item in &items {
+        let line = render_explorer_node_line(item, 0);
+        assert!(!line.spans.is_empty());
+    }
+
+    // 3. Seed two more DuckDB files so we test TRUE PARALLEL fan-out (3 concurrent attaches + 1 failure)
+    let hr_db = temp_dir.join("hr.duckdb");
+    let fin_db = temp_dir.join("finance.duckdb");
+    {
+        let c3 = Connection::open(&hr_db).unwrap();
+        c3.execute_batch("CREATE TABLE employees (emp_id INTEGER, dept VARCHAR);").unwrap();
+        let c4 = Connection::open(&fin_db).unwrap();
+        c4.execute_batch("CREATE TABLE ledger (entry_id INTEGER, amount DOUBLE);").unwrap();
+    }
+    let hr_entry = crate::workspace::WorkspaceAttachment {
+        alias: "hr_db".to_string(),
+        attach_type: "duckdb".to_string(),
+        path: Some(hr_db.to_string_lossy().to_string()),
+        ..Default::default()
+    };
+    let fin_entry = crate::workspace::WorkspaceAttachment {
+        alias: "fin_db".to_string(),
+        attach_type: "duckdb".to_string(),
+        path: Some(fin_db.to_string_lossy().to_string()),
+        ..Default::default()
+    };
+
+    let worker = execution::WorkspaceAttachWorker::spawn(
+        &opened.conn,
+        temp_dir.clone(),
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(worker.send(execution::WorkspaceAttachCmd::AttachStartup {
+        secrets_config: plan.config.clone(),
+        entries: vec![
+            plan.config.attachments[0].clone(),
+            hr_entry,
+            fin_entry,
+            plan.config.attachments[1].clone(), // missing env var -> immediate Failed
+        ],
+    }));
+
+    let mut live_meta = initial_meta;
+    let mut connected_aliases: HashSet<String> = HashSet::new();
+    let mut warmed_terms: Vec<String> = Vec::new();
+    let mut saw_failed_missing = false;
+    let mut saw_idle = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !saw_idle && std::time::Instant::now() < deadline {
+        if let Ok(ev) = worker.ev_rx.recv_timeout(Duration::from_millis(500)) {
+            match ev {
+                execution::WorkspaceAttachEvent::Connected {
+                    alias,
+                    is_default,
+                    db_info,
+                    ..
+                } => {
+                    if alias == "sales_db" {
+                        assert!(is_default);
+                        assert!(db_info.tables.iter().any(|t| t.name == "orders"));
+                    }
+                    merge_database_into_metadata(&mut live_meta, *db_info);
+                    connected_aliases.insert(alias);
+                }
+                execution::WorkspaceAttachEvent::ColumnsWarmed { terms, .. } => {
+                    warmed_terms.extend(terms.clone());
+                    merge_dictionary_terms(&mut live_meta, terms);
+                }
+                execution::WorkspaceAttachEvent::Failed { failed }
+                    if failed.alias == "missing_tok" =>
+                {
+                    saw_failed_missing = true;
+                }
+                execution::WorkspaceAttachEvent::BatchIdle => {
+                    saw_idle = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_idle, "Parallel attach batch should finish cleanly");
+    assert!(saw_failed_missing, "Missing-env entry should emit Failed without stalling siblings");
+    assert!(connected_aliases.contains("sales_db"));
+    assert!(connected_aliases.contains("hr_db"));
+    assert!(connected_aliases.contains("fin_db"));
+    assert!(
+        warmed_terms.iter().any(|t| t == "orders.total")
+            && warmed_terms.iter().any(|t| t == "employees.dept")
+            && warmed_terms.iter().any(|t| t == "ledger.amount"),
+        "Deferred column warming should populate autocomplete terms for all parallel catalogs: {:?}",
+        warmed_terms
+    );
+
+    // 4. Verify Explorer column cache avoids re-querying DuckDB on subsequent rebuilds
+    let mut exp_groups = HashSet::new();
+    exp_groups.insert("db:sales_db".to_string());
+    exp_groups.insert("sales_db:Tables".to_string());
+    let mut exp_tables = HashSet::new();
+    exp_tables.insert("sales_db.main.orders".to_string());
+    let nodes_cached = rebuild_explorer_nodes_with_mode(
+        &live_meta,
+        &exp_groups,
+        &exp_tables,
+        &opened.conn,
+        false,
+        true,
+        &mut col_cache,
+        &empty_refreshing,
+    );
+    assert!(nodes_cached.iter().any(|n| n.name == "total"));
+    assert!(
+        col_cache.contains_key(&(
+            "sales_db".to_string(),
+            "main".to_string(),
+            "orders".to_string()
+        )),
+        "Expanded table columns must be cached in ExplorerColumnCache"
+    );
+
+    // 5. Verify lazy DuckLake Snapshots placeholder renders "(Enter to load)" when snapshots_loaded=false
+    let lazy_lake = crate::catalog::DatabaseInfo {
+        name: "lazy_lake".to_string(),
+        db_type: "ducklake".to_string(),
+        path: Some("ducklake:meta".to_string()),
+        is_active: false,
+        readonly: false,
+        tables: vec![],
+        views: vec![],
+        triggers: vec![],
+        snapshots: vec![],
+        snapshots_loaded: false,
+    };
+    merge_database_into_metadata(&mut live_meta, lazy_lake);
+    exp_groups.insert("db:lazy_lake".to_string());
+    let lake_nodes = rebuild_explorer_nodes_with_mode(
+        &live_meta,
+        &exp_groups,
+        &HashSet::new(),
+        &opened.conn,
+        false,
+        true,
+        &mut col_cache,
+        &empty_refreshing,
+    );
+    assert!(lake_nodes
+        .iter()
+        .any(|n| n.display.contains("Snapshots (Enter to load)")));
+
+    // 6. Trigger on-demand lazy connect via AttachSingle
+    assert!(worker.send(execution::WorkspaceAttachCmd::AttachSingle {
+        entry: plan.config.attachments[2].clone(),
+        reload_env_and_secrets: false,
+        select_as_active: true,
+    }));
+
+    let mut saw_connected_archive = false;
+    let mut saw_lazy_idle = false;
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(5);
+    while !saw_lazy_idle && std::time::Instant::now() < deadline2 {
+        if let Ok(ev) = worker.ev_rx.recv_timeout(Duration::from_millis(500)) {
+            match ev {
+                execution::WorkspaceAttachEvent::Connected {
+                    alias,
+                    select_as_active,
+                    db_info,
+                    ..
+                } if alias == "archive_db" => {
+                    assert!(select_as_active);
+                    assert!(db_info.tables.iter().any(|t| t.name == "old_orders"));
+                    saw_connected_archive = true;
+                }
+                execution::WorkspaceAttachEvent::BatchIdle => {
+                    saw_lazy_idle = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_connected_archive && saw_lazy_idle);
+
+    // Main connection immediately sees all 4 attached catalogs!
+    let count: i64 = opened
+        .conn
+        .query_row(
+            "SELECT count(*) FROM duckdb_databases() WHERE database_name IN ('sales_db', 'hr_db', 'fin_db', 'archive_db');",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 4);
+
+    worker.shutdown();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_scoped_async_catalog_refresh_and_lazy_by_default_batch_connect() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp_dir = std::env::temp_dir().join(format!("duckpack_scoped_ref_{}", ts));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let primary_db = temp_dir.join("primary.duckdb");
+    let lake_a = temp_dir.join("lake_a.duckdb");
+    let lake_b = temp_dir.join("lake_b.duckdb");
+    let eager_sec = temp_dir.join("eager_sec.duckdb");
+    {
+        Connection::open(&primary_db)
+            .unwrap()
+            .execute_batch("CREATE TABLE t_primary (id INT);")
+            .unwrap();
+        Connection::open(&lake_a)
+            .unwrap()
+            .execute_batch("CREATE TABLE t_a (id INT);")
+            .unwrap();
+        Connection::open(&lake_b)
+            .unwrap()
+            .execute_batch("CREATE TABLE t_b (id INT);")
+            .unwrap();
+        Connection::open(&eager_sec)
+            .unwrap()
+            .execute_batch("CREATE TABLE t_eager (id INT);")
+            .unwrap();
+    }
+
+    // 1. Verify [workspace] lazy_by_default = true + default auto-eager + explicit lazy = false + env override
+    let toml_content = format!(
+        r#"[project]
+name = "lazy_default_ws"
+
+[workspace]
+lazy_by_default = true
+
+[[attach]]
+alias = "primary_db"
+type = "duckdb"
+path = "{}"
+default = true
+
+[[attach]]
+alias = "eager_sec"
+type = "duckdb"
+path = "{}"
+lazy = false
+
+[[attach]]
+alias = "lake_a"
+type = "duckdb"
+path = "{}"
+
+[[attach]]
+alias = "lake_b"
+type = "duckdb"
+path = "{}"
+
+[env.dev]
+lazy_by_default = false
+"#,
+        primary_db.to_string_lossy().replace('\\', "/"),
+        eager_sec.to_string_lossy().replace('\\', "/"),
+        lake_a.to_string_lossy().replace('\\', "/"),
+        lake_b.to_string_lossy().replace('\\', "/"),
+    );
+    std::fs::write(temp_dir.join("duckpack.toml"), toml_content).unwrap();
+
+    let cfg_default = crate::workspace::load_workspace_config(&temp_dir, None).unwrap();
+    assert!(cfg_default.lazy_by_default);
+    assert!(!cfg_default.attachments[0].lazy, "default=true should connect eagerly unless lazy=true");
+    assert!(!cfg_default.attachments[1].lazy, "explicit lazy=false should override lazy_by_default");
+    assert!(cfg_default.attachments[2].lazy, "lake_a should inherit lazy_by_default=true");
+    assert!(cfg_default.attachments[3].lazy, "lake_b should inherit lazy_by_default=true");
+
+    let cfg_dev = crate::workspace::load_workspace_config(&temp_dir, Some("dev")).unwrap();
+    assert!(!cfg_dev.lazy_by_default);
+    assert!(
+        cfg_dev.attachments.iter().all(|a| !a.lazy),
+        "[env.dev] lazy_by_default=false should make all inherited attachments eager"
+    );
+
+    // 2. Verify AttachBatch connects all lazy catalogs in parallel & RefreshCatalog updates a single catalog
+    let conn = Connection::open_in_memory().unwrap();
+    let worker =
+        execution::WorkspaceAttachWorker::spawn(&conn, temp_dir.clone(), None, false).unwrap();
+
+    let lazy_batch: Vec<_> = cfg_default
+        .attachments
+        .iter()
+        .filter(|a| a.lazy)
+        .cloned()
+        .collect();
+    assert_eq!(lazy_batch.len(), 2);
+    assert!(worker.send(execution::WorkspaceAttachCmd::AttachBatch {
+        entries: lazy_batch,
+    }));
+
+    let mut meta = load_explorer_metadata_with_options(&conn, &temp_dir, false, false, false);
+    let mut connected_lazy = HashSet::new();
+    let mut batch_idle = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !batch_idle && std::time::Instant::now() < deadline {
+        if let Ok(ev) = worker.ev_rx.recv_timeout(Duration::from_millis(500)) {
+            match ev {
+                execution::WorkspaceAttachEvent::Connected { alias, db_info, .. } => {
+                    merge_database_into_metadata(&mut meta, *db_info);
+                    connected_lazy.insert(alias);
+                }
+                execution::WorkspaceAttachEvent::BatchIdle => batch_idle = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(batch_idle);
+    assert!(connected_lazy.contains("lake_a") && connected_lazy.contains("lake_b"));
+
+    // Create a brand new table in lake_a and run SCOPED RefreshCatalog for ONLY lake_a
+    conn.execute_batch("CREATE TABLE lake_a.main.t_a_new (x INT);")
+        .unwrap();
+    assert!(worker.send(execution::WorkspaceAttachCmd::RefreshCatalog {
+        alias: "lake_a".to_string(),
+        db_type: "duckdb".to_string(),
+        include_snapshots: false,
+    }));
+
+    let mut refreshed_a = false;
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(5);
+    while !refreshed_a && std::time::Instant::now() < deadline2 {
+        if let Ok(ev) = worker.ev_rx.recv_timeout(Duration::from_millis(500)) {
+            if let execution::WorkspaceAttachEvent::CatalogRefreshed {
+                alias,
+                db_info: Some(info),
+            } = ev
+            {
+                assert_eq!(alias, "lake_a");
+                assert!(info.tables.iter().any(|t| t.name == "t_a_new"));
+                merge_database_into_metadata(&mut meta, *info);
+                refreshed_a = true;
+            }
+        }
+    }
+    assert!(refreshed_a, "Scoped RefreshCatalog should discover new table in lake_a");
+
+    // 3. Verify selected_catalog_for_explorer_node & [⏳ refreshing...] badge rendering
+    let mut exp_groups = HashSet::new();
+    exp_groups.insert("db:lake_a".to_string());
+    exp_groups.insert("lake_a:Tables".to_string());
+    let mut exp_tables = HashSet::new();
+    exp_tables.insert("lake_a.main.t_a_new".to_string());
+    let mut col_cache = ExplorerColumnCache::new();
+    let mut refreshing = HashSet::new();
+    refreshing.insert("lake_a".to_string());
+    let nodes = rebuild_explorer_nodes_with_mode(
+        &meta,
+        &exp_groups,
+        &exp_tables,
+        &conn,
+        false,
+        true,
+        &mut col_cache,
+        &refreshing,
+    );
+    let db_idx = nodes.iter().position(|n| n.name == "db:lake_a").unwrap();
+    let grp_idx = nodes.iter().position(|n| n.name == "lake_a:Tables").unwrap();
+    let tbl_idx = nodes.iter().position(|n| n.name == "t_a_new").unwrap();
+    let col_idx = nodes.iter().position(|n| n.name == "x").unwrap();
+
+    assert!(
+        nodes[db_idx].display.contains("refreshing..."),
+        "Refreshing catalog should display live badge: {}",
+        nodes[db_idx].display
+    );
+    assert_eq!(selected_catalog_for_explorer_node(&nodes, db_idx).as_deref(), Some("lake_a"));
+    assert_eq!(selected_catalog_for_explorer_node(&nodes, grp_idx).as_deref(), Some("lake_a"));
+    assert_eq!(selected_catalog_for_explorer_node(&nodes, tbl_idx).as_deref(), Some("lake_a"));
+    assert_eq!(selected_catalog_for_explorer_node(&nodes, col_idx).as_deref(), Some("lake_a"));
+
+    // 4. Verify Expand All / Collapse All helpers for Database & Project modes
+    collapse_all_explorer_nodes(&mut exp_groups, &mut exp_tables);
+    assert!(exp_groups.is_empty() && exp_tables.is_empty());
+    expand_all_explorer_groups(&meta, true, &mut exp_groups);
+    assert!(exp_groups.contains("db:lake_a") && exp_groups.contains("lake_a:Tables"));
+    assert!(exp_groups.contains("db:lake_b") && exp_groups.contains("lake_b:Tables"));
+    assert!(!exp_groups.contains("Secrets & Cloud Buckets"), "Expand All must not trigger S3 glob scans");
+
+    let mut proj_groups = HashSet::new();
+    expand_all_project_groups(&mut proj_groups);
+    assert_eq!(proj_groups.len(), 8);
+    assert!(proj_groups.contains("proj:tables") && proj_groups.contains("proj:views"));
+    collapse_all_project_groups(&mut proj_groups);
+    assert!(proj_groups.is_empty());
+
+    worker.shutdown();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_sql_intellisense_context_aliases_ctes_functions_and_popup_render() {
+    use crate::ide::intellisense::{
+        ColumnValueCache, CompletionKind, IntellisenseState, cursor_in_string_or_comment,
+        render_intellisense_popup,
+    };
+
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE SCHEMA mart;
+         CREATE TABLE customers (id INT PRIMARY KEY, tier VARCHAR);
+         CREATE TABLE orders (
+             order_id BIGINT PRIMARY KEY,
+             customer_id INT REFERENCES customers(id),
+             status VARCHAR,
+             total_amount DOUBLE
+         );
+         CREATE TABLE shipments (shipment_id BIGINT, order_id BIGINT, carrier VARCHAR);
+         CREATE TABLE mart.daily_rev (rev_date DATE, net_revenue DOUBLE);
+         INSERT INTO customers VALUES (1, 'gold'), (2, 'silver');
+         INSERT INTO orders VALUES
+             (101, 1, 'pending', 49.99),
+             (102, 1, 'shipped', 120.00),
+             (103, 2, 'cancelled', 15.00);",
+    )
+    .unwrap();
+    let temp_dir = std::env::temp_dir().join(format!(
+        "duckpack_intellisense_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let meta = load_explorer_metadata(&conn, &temp_dir, false);
+    let funcs = load_duckdb_functions(&conn);
+    assert!(
+        funcs.iter().any(|f| f.name.eq_ignore_ascii_case("strftime")),
+        "Live duckdb_functions() loader must discover built-in functions like strftime"
+    );
+    assert!(
+        meta.foreign_keys.iter().any(|fk| {
+            fk.from_table == "orders"
+                && fk.from_column == "customer_id"
+                && fk.to_table == "customers"
+                && fk.to_column == "id"
+        }),
+        "Foreign key metadata should be loaded from duckdb_constraints()"
+    );
+
+    let lazy_pending = vec![PendingWorkspaceNode {
+        entry: crate::workspace::WorkspaceAttachment {
+            alias: "archive_lake".to_string(),
+            attach_type: "ducklake".to_string(),
+            lazy: true,
+            ..Default::default()
+        },
+        state: PendingAttachState::Lazy,
+    }];
+    let mut value_cache = ColumnValueCache::new();
+    let mut is = IntellisenseState::new();
+
+    // 1. Table alias resolution even when cursor is in SELECT ABOVE the FROM clause!
+    let lines_alias = vec![
+        "SELECT o.tot".to_string(),
+        "FROM orders o".to_string(),
+    ];
+    is.update(&lines_alias, 0, 12, &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    assert!(is.is_open);
+    assert_eq!(is.replace_len, 3);
+    assert_eq!(is.items[0].label, "total_amount");
+    assert_eq!(is.items[0].kind, CompletionKind::Column);
+    assert!(is.items[0].detail.contains("DOUBLE"));
+
+    // 2. Clause-aware FROM completion prioritizes CTEs & tables
+    let lines_cte = vec![
+        "WITH recent_orders AS (SELECT order_id, total_amount AS amt FROM orders)".to_string(),
+        "SELECT * FROM rec".to_string(),
+    ];
+    is.update(&lines_cte, 1, 17, &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    assert!(is.is_open);
+    assert_eq!(is.items[0].label, "recent_orders");
+    assert_eq!(is.items[0].kind, CompletionKind::Cte);
+
+    // 3. CTE dot completion resolves projected column alias `amt`!
+    let lines_cte_dot = vec![
+        "WITH recent_orders AS (SELECT order_id, total_amount AS amt FROM orders)".to_string(),
+        "SELECT r.a FROM recent_orders r".to_string(),
+    ];
+    is.update(&lines_cte_dot, 1, 10, &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    assert!(is.is_open);
+    assert!(is.items.iter().any(|it| it.label == "amt" && it.kind == CompletionKind::Column));
+
+    // 4. Multi-part dot chain (`memory.mart.` -> `daily_rev`)
+    let lines_dot_chain = vec!["SELECT * FROM memory.mart.".to_string()];
+    is.update(&lines_dot_chain, 0, 26, &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    assert!(is.is_open);
+    assert!(is.items.iter().any(|it| it.label == "daily_rev" && it.kind == CompletionKind::Table));
+
+    // 5. Lazy catalog dot hint (`archive_lake.` shows non-insertable hint, never blocks!)
+    let lines_lazy = vec!["SELECT * FROM archive_lake.".to_string()];
+    is.update(&lines_lazy, 0, 27, &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    assert!(is.is_open);
+    assert!(is.items[0].is_hint && is.items[0].label.contains("lazy"));
+
+    // 6. Suppresses auto-trigger inside strings & comments (manual Ctrl+Space still works)
+    let lines_str = vec!["SELECT 'orders.'".to_string()];
+    assert!(cursor_in_string_or_comment(&lines_str, 0, 15));
+    is.update(&lines_str, 0, 15, &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    assert!(!is.is_open, "Auto-trigger must stay silent inside string literals");
+
+    let lines_comment = vec!["-- SELECT ord".to_string()];
+    assert!(cursor_in_string_or_comment(&lines_comment, 0, 13));
+    is.update(&lines_comment, 0, 13, &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    assert!(!is.is_open, "Auto-trigger must stay silent inside SQL comments");
+
+    // 7. Function acceptance inserts `strftime()` and places cursor inside parentheses `strftime(|)`
+    let mut tab = EditorTab::new("memory".to_string());
+    tab.textarea.insert_str("SELECT strft");
+    let lines_fn: Vec<String> = tab.textarea.lines().to_vec();
+    let cur = tab.textarea.cursor();
+    is.update(&lines_fn, cur.0, cur.1, &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    assert!(is.is_open);
+    let strf_idx = is
+        .items
+        .iter()
+        .position(|it| it.label.eq_ignore_ascii_case("strftime"))
+        .expect("strftime should appear in IntelliSense");
+    is.selected_index = strf_idx;
+    let _ = accept_intellisense_selection(&mut tab, &mut is);
+    assert_eq!(tab.textarea.lines()[0], "SELECT strftime()");
+    assert_eq!(
+        tab.textarea.cursor(),
+        (0, "SELECT strftime(".len()),
+        "Cursor should be positioned inside function parentheses"
+    );
+
+    // 8. Smart `JOIN ... ON ` suggestions: Tier 1 declared FK (`o.customer_id = c.id`) & Tier 2 shared key (`o.order_id = s.order_id`)
+    let lines_join_fk = vec!["SELECT * FROM orders o JOIN customers c ON ".to_string()];
+    is.update(&lines_join_fk, 0, lines_join_fk[0].len(), &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    assert!(is.is_open, "JOIN ... ON should auto-trigger IntelliSense");
+    assert_eq!(is.items[0].kind, CompletionKind::JoinCondition);
+    assert_eq!(is.items[0].label, "o.customer_id = c.id");
+    assert_eq!(is.items[0].detail, "FK join");
+
+    let lines_join_shared = vec!["SELECT * FROM orders o JOIN shipments s ON ".to_string()];
+    is.update(&lines_join_shared, 0, lines_join_shared[0].len(), &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    assert!(is.is_open);
+    assert_eq!(is.items[0].label, "o.order_id = s.order_id");
+    assert_eq!(is.items[0].detail, "matching key");
+
+    // 9. Async bounded `IN (...)` value suggestions: cache miss emits sample request, cache hit quotes & excludes used!
+    let lines_in = vec!["SELECT * FROM orders o WHERE o.status IN (".to_string()];
+    let req = is.update(
+        &lines_in,
+        0,
+        lines_in[0].len(),
+        &meta,
+        &funcs,
+        "memory",
+        &lazy_pending,
+        &[],
+        &value_cache,
+        false,
+    );
+    let req = req.expect("Cache miss inside IN (...) must emit a ValueSampleRequest");
+    assert_eq!(req.table, "orders");
+    assert_eq!(req.column, "status");
+    assert!(is.is_open && is.items[0].is_hint, "Should show non-blocking sampling hint while loading");
+
+    let sampled = sample_distinct_column_values(&conn, &req.database, &req.schema, &req.table, &req.column, false);
+    assert_eq!(sampled, vec!["cancelled", "pending", "shipped"]);
+    value_cache.insert(
+        ("memory".to_string(), "main".to_string(), "orders".to_string(), "status".to_string()),
+        sampled,
+    );
+
+    // After cache populated + `'pending', ` already entered -> suggests remaining quoted values only!
+    let lines_in_2 = vec!["SELECT * FROM orders o WHERE o.status IN ('pending', ".to_string()];
+    let req2 = is.update(
+        &lines_in_2,
+        0,
+        lines_in_2[0].len(),
+        &meta,
+        &funcs,
+        "memory",
+        &lazy_pending,
+        &[],
+        &value_cache,
+        false,
+    );
+    assert!(req2.is_none(), "Cache hit should not trigger another DB sample");
+    assert!(is.is_open);
+    let labels: Vec<&str> = is.items.iter().map(|it| it.label.as_str()).collect();
+    assert_eq!(labels, vec!["'cancelled'", "'shipped'"]);
+
+    // Numeric column (`customer_id`) stays unquoted!
+    let num_vals = sample_distinct_column_values(&conn, "memory", "main", "orders", "customer_id", false);
+    assert_eq!(num_vals, vec!["1", "2"]);
+    value_cache.insert(
+        ("memory".to_string(), "main".to_string(), "orders".to_string(), "customer_id".to_string()),
+        num_vals,
+    );
+    let lines_in_num = vec!["SELECT * FROM orders o WHERE o.customer_id IN (".to_string()];
+    is.update(&lines_in_num, 0, lines_in_num[0].len(), &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    let num_labels: Vec<&str> = is.items.iter().map(|it| it.label.as_str()).collect();
+    assert_eq!(num_labels, vec!["1", "2"]);
+
+    // 9b. `WHERE x = ` / `!= ` / `<> ` equality value suggestions (reuses same cache, never hijacks JOIN ON or `alias.`)
+    let lines_eq = vec!["SELECT * FROM orders o WHERE o.status = ".to_string()];
+    is.update(&lines_eq, 0, lines_eq[0].len(), &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    assert!(is.is_open);
+    let eq_labels: Vec<&str> = is.items.iter().map(|it| it.label.as_str()).collect();
+    assert_eq!(eq_labels, vec!["'cancelled'", "'pending'", "'shipped'"]);
+
+    let lines_neq_partial = vec!["SELECT * FROM orders o WHERE o.status != 'pe".to_string()];
+    is.update(&lines_neq_partial, 0, lines_neq_partial[0].len(), &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    assert!(is.is_open);
+    assert_eq!(is.items[0].label, "'pending'");
+    assert_eq!(is.replace_len, 3, "Should replace `'pe` cleanly without doubling quotes");
+
+    // Ensure `WHERE o.customer_id = c.` still triggers table alias column completion, NOT value suggestions!
+    let lines_eq_alias = vec!["SELECT * FROM orders o, customers c WHERE o.customer_id = c.".to_string()];
+    is.update(&lines_eq_alias, 0, lines_eq_alias[0].len(), &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    assert!(is.is_open);
+    assert!(
+        is.items.iter().any(|it| it.label == "id" && it.kind == CompletionKind::Column),
+        "Dot after '=' must still complete columns on alias 'c.'"
+    );
+
+    // 9c. CTE-safe multi-statement splitter (`statement_span_at_cursor`)
+    let multi_lines = vec![
+        "WITH cte1 AS (SELECT 1 AS id),".to_string(),
+        "     cte2 AS (SELECT id FROM cte1)".to_string(),
+        "SELECT * FROM cte2 WHERE label <> 'a;b'; -- comment; ignored".to_string(),
+        "".to_string(),
+        "SELECT * FROM orders LIMIT 5;".to_string(),
+    ];
+    let sp1 = crate::ide::intellisense::statement_span_at_cursor(&multi_lines, 1, 10).unwrap();
+    assert_eq!(sp1.index, 1);
+    assert_eq!(sp1.total, 2);
+    assert!(sp1.sql.starts_with("WITH cte1") && sp1.sql.contains("'a;b';"));
+
+    let sp2 = crate::ide::intellisense::statement_span_at_cursor(&multi_lines, 4, 5).unwrap();
+    assert_eq!(sp2.index, 2);
+    assert_eq!(sp2.total, 2);
+    assert_eq!(sp2.sql, "SELECT * FROM orders LIMIT 5;");
+
+    // Single statement with trailing semicolon still reports total == 1
+    let single_lines = vec!["SELECT 42;".to_string()];
+    let sp_single = crate::ide::intellisense::statement_span_at_cursor(&single_lines, 0, 5).unwrap();
+    assert_eq!(sp_single.index, 1);
+    assert_eq!(sp_single.total, 1);
+
+    // 10. Popup renderer works cleanly both below cursor and flipped above near bottom of Editor
+    is.update(&lines_alias, 0, 12, &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    assert!(is.is_open);
+    let backend = ratatui::backend::TestBackend::new(100, 30);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal
+        .draw(|f| {
+            let ed_rect = Rect::new(20, 2, 78, 16);
+            render_intellisense_popup(f, &mut is, ed_rect, 1, 12);
+            assert!(is.popup_rect.y >= 4, "Popup should render below cursor row 1");
+            // Near bottom edge -> flips above cursor
+            render_intellisense_popup(f, &mut is, ed_rect, 13, 12);
+            assert!(is.popup_rect.y < 15, "Popup should flip above cursor near bottom edge");
+        })
+        .unwrap();
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_live_sql_diagnostics_and_quick_fixes() {
+    use crate::ide::execution::{WorkspaceAttachCmd, WorkspaceAttachEvent, WorkspaceAttachWorker};
+    use crate::ide::intellisense::{
+        is_safe_for_live_prepare, parse_duckdb_diagnostic, statement_span_at_cursor, CompletionKind,
+        IntellisenseState,
+    };
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "dp_ide_lint_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE clients ("ClientID" BIGINT PRIMARY KEY, "ClientName" VARCHAR);
+        INSERT INTO clients VALUES (1, 'Acme Corp');
+        "#,
+    )
+    .unwrap();
+
+    let meta = load_explorer_metadata(&conn, &temp_dir, false);
+    let funcs = load_duckdb_functions(&conn);
+
+    // 1. Safety guardrail: read-only & read-only typos allowed; DDL/DML/remote/lazy rejected
+    let lazy_pending = vec![PendingWorkspaceNode {
+        entry: crate::workspace::WorkspaceAttachment {
+            alias: "archive_lake".to_string(),
+            attach_type: "ducklake".to_string(),
+            lazy: true,
+            ..Default::default()
+        },
+        state: PendingAttachState::Lazy,
+    }];
+    assert!(is_safe_for_live_prepare("SELECT ClientID FROM clients", &lazy_pending, &[]));
+    assert!(is_safe_for_live_prepare("WITH x AS (SELECT 1) SELECT * FROM x", &lazy_pending, &[]));
+    assert!(is_safe_for_live_prepare("SELEC * FROM clients", &lazy_pending, &[]));
+    assert!(!is_safe_for_live_prepare("DROP TABLE clients", &lazy_pending, &[]));
+    assert!(!is_safe_for_live_prepare("DELETE FROM clients WHERE 1=1", &lazy_pending, &[]));
+    assert!(!is_safe_for_live_prepare("INSERT INTO clients VALUES (2, 'X')", &lazy_pending, &[]));
+    assert!(!is_safe_for_live_prepare("SELECT * FROM read_parquet('s3://bucket/a.parquet')", &lazy_pending, &[]));
+    assert!(!is_safe_for_live_prepare("SELECT * FROM mssql_scan('db', 'SELECT 1')", &lazy_pending, &[]));
+    assert!(!is_safe_for_live_prepare("SELECT * FROM archive_lake.orders", &lazy_pending, &[]));
+
+    // 2. Column typo: `client_id` -> `ClientID` via real DuckDB prepare()
+    let col_lines = vec!["SELECT client_id FROM clients".to_string()];
+    let col_err = conn.prepare(&col_lines[0]).unwrap_err().to_string();
+    let col_diag = parse_duckdb_diagnostic(&col_err, 0, &col_lines, &meta, &funcs, "memory");
+    assert_eq!(col_diag.row, 0);
+    assert_eq!(col_diag.bad_token.as_deref(), Some("client_id"));
+    assert_eq!(col_diag.col, 7, "Should point exactly at 'client_id'");
+    assert!(
+        col_diag.fixes.iter().any(|f| f == "ClientID"),
+        "Expected 'ClientID' in fixes, got {:?}",
+        col_diag.fixes
+    );
+
+    // 3. Apply Quick-Fix via open_quick_fixes + accept_intellisense_selection -> valid SQL!
+    let mut tab = EditorTab::new("memory".to_string());
+    tab.load_content(&col_lines[0], None);
+    let tok_len = col_diag.bad_token.as_deref().unwrap().chars().count();
+    tab.textarea.move_cursor(tui_textarea::CursorMove::Jump(
+        col_diag.row as u16,
+        (col_diag.col + tok_len) as u16,
+    ));
+    let mut is = IntellisenseState::new();
+    assert!(is.open_quick_fixes(&col_diag));
+    assert_eq!(is.items[0].kind, CompletionKind::QuickFix);
+    assert_eq!(is.items[0].label, "ClientID");
+    assert!(is.user_navigated, "Quick-fix popup should allow immediate Enter or Tab");
+    let msg = accept_intellisense_selection(&mut tab, &mut is);
+    assert!(msg.is_none());
+    let fixed_sql = tab.textarea.lines().join("\n");
+    assert_eq!(fixed_sql, "SELECT ClientID FROM clients");
+    assert!(
+        conn.prepare(&fixed_sql).is_ok(),
+        "Fixed SQL should prepare cleanly: {fixed_sql}"
+    );
+
+    // 4. Table typo (`clints` -> `clients`) & multi-statement row offset
+    let multi_lines = vec![
+        "SELECT 1;".to_string(),
+        "".to_string(),
+        "SELECT * FROM clints".to_string(),
+    ];
+    let sp2 = statement_span_at_cursor(&multi_lines, 2, 10).unwrap();
+    assert_eq!(sp2.start_row, 2);
+    let tbl_err = conn.prepare(&sp2.sql).unwrap_err().to_string();
+    let tbl_diag = parse_duckdb_diagnostic(&tbl_err, sp2.start_row, &multi_lines, &meta, &funcs, "memory");
+    assert_eq!(tbl_diag.row, 2, "Diagnostic row must include multi-statement offset");
+    assert!(
+        tbl_diag.fixes.iter().any(|f| f == "clients"),
+        "Expected 'clients' in table typo fixes, got {:?}",
+        tbl_diag.fixes
+    );
+
+    // 5. Syntax typo (`SELEC` -> `SELECT`)
+    let syn_lines = vec!["SELEC * FROM clients".to_string()];
+    let syn_err = conn.prepare(&syn_lines[0]).unwrap_err().to_string();
+    let syn_diag = parse_duckdb_diagnostic(&syn_err, 0, &syn_lines, &meta, &funcs, "memory");
+    assert!(
+        syn_diag.fixes.iter().any(|f| f == "SELECT"),
+        "Expected 'SELECT' in syntax typo fixes, got {:?}",
+        syn_diag.fixes
+    );
+
+    // 6. End-to-end background ValidateSql worker command (including DB switching back & forth!)
+    let db2_path = temp_dir.join("second_db.duckdb");
+    conn.execute_batch(&format!(
+        "ATTACH '{}' AS second_db; CREATE TABLE second_db.invoices (invoice_id INT);",
+        db2_path.to_string_lossy().replace('\'', "''")
+    ))
+    .unwrap();
+    let worker = WorkspaceAttachWorker::spawn(&conn, temp_dir.clone(), None, false).unwrap();
+    assert!(worker.send(WorkspaceAttachCmd::ValidateSql {
+        generation: 1,
+        tab_index: 0,
+        target_database: "memory".to_string(),
+        stmt_start_row: 0,
+        sql: "SELECT client_id FROM clients".to_string(),
+    }));
+    let ev1 = worker
+        .ev_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("Expected SqlValidated event for broken SQL");
+    match ev1 {
+        WorkspaceAttachEvent::SqlValidated {
+            generation,
+            error,
+            ..
+        } => {
+            assert_eq!(generation, 1);
+            assert!(error.is_some(), "Expected error for invalid column");
+        }
+        _ => panic!("Unexpected WorkspaceAttachEvent variant"),
+    }
+
+    assert!(worker.send(WorkspaceAttachCmd::ValidateSql {
+        generation: 2,
+        tab_index: 0,
+        target_database: "memory".to_string(),
+        stmt_start_row: 0,
+        sql: "SELECT ClientID FROM clients".to_string(),
+    }));
+    let ev2 = worker
+        .ev_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("Expected SqlValidated event for valid SQL");
+    match ev2 {
+        WorkspaceAttachEvent::SqlValidated {
+            generation,
+            error,
+            ..
+        } => {
+            assert_eq!(generation, 2);
+            assert!(error.is_none(), "Expected None for valid SQL, got {:?}", error);
+        }
+        _ => panic!("Unexpected WorkspaceAttachEvent variant"),
+    }
+
+    // Switching to wrong DB reports table missing; switching back to right DB clears the error!
+    assert!(worker.send(WorkspaceAttachCmd::ValidateSql {
+        generation: 3,
+        tab_index: 0,
+        target_database: "memory".to_string(),
+        stmt_start_row: 0,
+        sql: "SELECT invoice_id FROM invoices".to_string(),
+    }));
+    match worker.ev_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
+        WorkspaceAttachEvent::SqlValidated { generation: 3, error, .. } => {
+            assert!(error.is_some(), "Expected error when querying second_db table from memory");
+        }
+        _ => panic!("Unexpected WorkspaceAttachEvent variant"),
+    }
+    assert!(worker.send(WorkspaceAttachCmd::ValidateSql {
+        generation: 4,
+        tab_index: 0,
+        target_database: "second_db".to_string(),
+        stmt_start_row: 0,
+        sql: "SELECT invoice_id FROM invoices".to_string(),
+    }));
+    match worker.ev_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
+        WorkspaceAttachEvent::SqlValidated { generation: 4, error, .. } => {
+            assert!(error.is_none(), "Switching back to second_db must clear error, got {:?}", error);
+        }
+        _ => panic!("Unexpected WorkspaceAttachEvent variant"),
+    }
+    worker.shutdown();
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_editor_tab_indent_dedent_block_and_auto_indent() {
+    use tui_textarea::{CursorMove, TextArea};
+
+    // 1. Soft-tab 4-space alignment on single cursor (col 0 -> +4, col 2 -> +2 to col 4)
+    let mut ta = TextArea::from(["SELECT"]);
+    ta.move_cursor(CursorMove::Jump(0, 0));
+    assert!(indent_editor(&mut ta));
+    assert_eq!(ta.lines(), &["    SELECT"]);
+    assert_eq!(ta.cursor(), (0, 4));
+
+    let mut ta2 = TextArea::from(["  WHERE"]);
+    ta2.move_cursor(CursorMove::Jump(0, 2));
+    assert!(indent_editor(&mut ta2));
+    assert_eq!(ta2.lines(), &["    WHERE"]);
+    assert_eq!(ta2.cursor(), (0, 4));
+
+    // 2. Shift+Tab single-line dedent removes up to 4 spaces (or 1 leading tab) and shifts cursor
+    assert!(dedent_editor(&mut ta));
+    assert_eq!(ta.lines(), &["SELECT"]);
+    assert_eq!(ta.cursor(), (0, 0));
+    assert!(!dedent_editor(&mut ta), "No leading whitespace -> no-op");
+
+    let mut ta_tab = TextArea::from(["\tFROM orders"]);
+    ta_tab.move_cursor(CursorMove::Jump(0, 5));
+    assert!(dedent_editor(&mut ta_tab));
+    assert_eq!(ta_tab.lines(), &["FROM orders"]);
+    assert_eq!(ta_tab.cursor(), (0, 4));
+
+    // 3. Multi-line block indent & dedent skips blank lines and preserves selection
+    let mut blk = TextArea::from(["SELECT", "id,", "", "name", "FROM users"]);
+    blk.move_cursor(CursorMove::Jump(1, 0));
+    blk.start_selection();
+    blk.move_cursor(CursorMove::Jump(3, 4));
+    assert!(indent_editor(&mut blk));
+    assert_eq!(
+        blk.lines(),
+        &["SELECT", "    id,", "", "    name", "FROM users"]
+    );
+    assert_eq!(blk.selection_range(), Some(((1, 4), (3, 8))));
+
+    // Dedent back while keeping selection intact
+    assert!(dedent_editor(&mut blk));
+    assert_eq!(blk.lines(), &["SELECT", "id,", "", "name", "FROM users"]);
+    assert_eq!(blk.selection_range(), Some(((1, 0), (3, 4))));
+
+    // 4. Auto-indent on Enter copies leading whitespace up to cursor
+    let mut auto = TextArea::from(["    AND status = 'open'"]);
+    auto.move_cursor(CursorMove::Jump(0, 23));
+    assert!(insert_auto_indented_newline(&mut auto));
+    assert_eq!(auto.lines(), &["    AND status = 'open'", "    "]);
+    assert_eq!(auto.cursor(), (1, 4));
+}
+
+#[test]
+fn test_column_profiler_summarize_histograms_top_values_and_render() {
+    use crate::ide::modals::profiler::{
+        compute_in_memory_profile, format_null_bar, render_sparkline,
+        run_column_distribution_on_conn, run_summarize_on_conn, ColumnDistribution,
+        ProfilerModalAction, ProfilerModalState, ProfilerSource,
+    };
+    use ratatui::crossterm::event::KeyEvent;
+
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE sales (
+            amount DOUBLE,
+            status VARCHAR,
+            created_at DATE
+        );
+        INSERT INTO sales
+        SELECT
+            CASE WHEN i <= 25 THEN i * 10.5 ELSE NULL END,
+            CASE
+                WHEN i <= 15 THEN 'shipped'
+                WHEN i <= 23 THEN 'pending'
+                WHEN i <= 27 THEN 'cancelled'
+                ELSE NULL
+            END,
+            CASE WHEN i <= 25 THEN DATE '2026-01-01' + CAST(i AS INTEGER) ELSE NULL END
+        FROM range(1, 31) t(i);
+        "#,
+    )
+    .unwrap();
+
+    // 1. Full-table SUMMARIZE stats
+    let table_src = ProfilerSource::Table {
+        label: "memory.sales".to_string(),
+        from_expr: "\"memory\".\"sales\"".to_string(),
+        target_database: "memory".to_string(),
+        is_temporary: false,
+        single_column: None,
+    };
+    let stats = run_summarize_on_conn(&conn, &table_src, true).unwrap();
+    assert_eq!(stats.len(), 3);
+    assert_eq!(stats[0].name, "amount");
+    assert_eq!(stats[0].count, 30);
+    assert!(
+        (stats[0].null_percentage - 16.67).abs() < 0.5,
+        "Expected ~16.67% nulls for amount, got {}",
+        stats[0].null_percentage
+    );
+
+    // 2. Numeric 16-bin histogram sparkline
+    let amount_dist = run_column_distribution_on_conn(&conn, &table_src, &stats[0], true).unwrap();
+    match &amount_dist {
+        ColumnDistribution::NumericHistogram {
+            bins,
+            non_null_count,
+            peak_count,
+            ..
+        } => {
+            assert_eq!(bins.len(), 16);
+            assert_eq!(*non_null_count, 25);
+            assert!(*peak_count >= 1);
+            let spark = render_sparkline(bins);
+            assert_eq!(spark.chars().count(), 16);
+            assert!(spark.chars().any(|c| c == '█'));
+        }
+        other => panic!("Expected NumericHistogram for amount, got {:?}", other),
+    }
+
+    // 3. Categorical Top-N frequency distribution
+    let status_dist = run_column_distribution_on_conn(&conn, &table_src, &stats[1], true).unwrap();
+    match &status_dist {
+        ColumnDistribution::TopValues {
+            entries,
+            non_null_count,
+        } => {
+            assert_eq!(*non_null_count, 27);
+            assert_eq!(entries[0], ("shipped".to_string(), 15));
+            assert_eq!(entries[1], ("pending".to_string(), 8));
+            assert_eq!(entries[2], ("cancelled".to_string(), 4));
+        }
+        other => panic!("Expected TopValues for status, got {:?}", other),
+    }
+
+    // 4. Temporal 16-bin histogram
+    let date_dist = run_column_distribution_on_conn(&conn, &table_src, &stats[2], true).unwrap();
+    assert!(
+        matches!(date_dist, ColumnDistribution::NumericHistogram { non_null_count: 25, .. }),
+        "Expected temporal NumericHistogram for created_at, got {:?}",
+        date_dist
+    );
+
+    // 5. Single-column pruned SUMMARIZE
+    let col_src = ProfilerSource::Table {
+        label: "sales.status".to_string(),
+        from_expr: "\"memory\".\"sales\"".to_string(),
+        target_database: "memory".to_string(),
+        is_temporary: false,
+        single_column: Some("status".to_string()),
+    };
+    let single_stats = run_summarize_on_conn(&conn, &col_src, true).unwrap();
+    assert_eq!(single_stats.len(), 1);
+    assert_eq!(single_stats[0].name, "status");
+
+    // 6. Null bar visual helpers
+    let (bar0, col0) = format_null_bar(0.0, 6);
+    assert_eq!(bar0, "░░░░░░");
+    assert_eq!(col0, Color::Green);
+    let (bar50, col50) = format_null_bar(50.0, 6);
+    assert_eq!(bar50, "███░░░");
+    assert_eq!(col50, Color::LightRed);
+
+    // 7. In-memory Results fallback
+    let (mem_stats, mem_dists) = compute_in_memory_profile(
+        &["score".to_string(), "tier".to_string()],
+        &[
+            vec!["10".to_string(), "gold".to_string()],
+            vec!["20".to_string(), "gold".to_string()],
+            vec!["NULL".to_string(), "silver".to_string()],
+        ],
+    );
+    assert_eq!(mem_stats.len(), 2);
+    assert_eq!(mem_stats[0].col_type, "NUMERIC");
+    assert!((mem_stats[0].null_percentage - 33.33).abs() < 0.5);
+    assert!(mem_dists.contains_key("tier"));
+
+    // 8. Async ProfilerModalState lifecycle + Ratatui render + 'q' SUMMARIZE SQL handoff
+    let mut modal = ProfilerModalState::new();
+    modal.open_for_source(table_src, &conn);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while modal.is_loading() && std::time::Instant::now() < deadline {
+        modal.poll_background();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!modal.is_loading());
+    assert_eq!(modal.stats.len(), 3);
+
+    // Trigger Enter to load distribution for selected column (`amount`)
+    modal.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &conn);
+    let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while modal.is_loading() && std::time::Instant::now() < deadline2 {
+        modal.poll_background();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(modal.distributions.contains_key("amount"));
+
+    let backend = ratatui::backend::TestBackend::new(110, 32);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| modal.render(f)).unwrap();
+
+    // Press 'q' -> emits SUMMARIZE SQL and closes modal
+    match modal.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), &conn) {
+        ProfilerModalAction::InsertSummarizeSql(sql) => {
+            assert!(sql.starts_with("SUMMARIZE SELECT * FROM \"memory\".\"sales\""));
+            assert!(!modal.is_open);
+        }
+        _ => panic!("Expected InsertSummarizeSql action on 'q'"),
+    }
 }

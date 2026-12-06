@@ -2,8 +2,8 @@ use duckpack::diff;
 use duckpack::engine::*;
 use duckpack::ide;
 use duckpack::session::{
-    apply_catalogs_with_executor, open_explore_session, shell_quote, validate_safe_ssh_remote,
-    TerminalGuard,
+    apply_catalogs_with_executor, open_explore_session_deferred, shell_quote,
+    validate_safe_ssh_remote, TerminalGuard,
 };
 use duckpack::tui;
 use std::panic;
@@ -625,8 +625,9 @@ fn main() -> Result<()> {
                 None
             };
 
-            // Validate workspace TOML hygiene & connect BEFORE entering alternate screen so any error prints cleanly
-            let opened = open_explore_session(
+            // Validate workspace TOML hygiene & open base connection BEFORE entering alternate screen,
+            // then attach [[secrets]] and [[attach]] catalogs asynchronously so the TUI launches instantly.
+            let opened = open_explore_session_deferred(
                 &project_dir,
                 cli.env.as_deref(),
                 &spec,
@@ -640,7 +641,7 @@ fn main() -> Result<()> {
             let backend = ratatui::backend::CrosstermBackend::new(stdout);
             let mut terminal = ratatui::Terminal::new(backend)?;
 
-            ide::run_ide_loop_with_workspace(
+            ide::run_ide_loop_with_deferred_workspace(
                 &mut terminal,
                 &opened.conn,
                 &project_dir,
@@ -648,6 +649,7 @@ fn main() -> Result<()> {
                 *quack_disable_ssl,
                 cli.env.as_deref(),
                 opened.ws_report,
+                opened.deferred_workspace,
             )?;
         }
         Commands::Deploy { project_dir, remote, db, port, auto_install } => {

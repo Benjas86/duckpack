@@ -271,6 +271,7 @@ pub struct OpenedExploreSession {
     pub display_db: String,
     pub active_catalog: Option<String>,
     pub ws_report: Option<WorkspaceApplyReport>,
+    pub deferred_workspace: Option<crate::workspace::DeferredWorkspacePlan>,
 }
 
 /// Unified workspace-mode vs primary-target boot for CLI `duckpack explore` and Python `duckpack.explore()`.
@@ -304,6 +305,7 @@ pub fn open_explore_session(
             display_db,
             active_catalog,
             ws_report: Some(report),
+            deferred_workspace: None,
         })
     } else {
         let conn = spec.connect()?;
@@ -322,6 +324,67 @@ pub fn open_explore_session(
             display_db: spec.db.clone(),
             active_catalog,
             ws_report: Some(report),
+            deferred_workspace: None,
+        })
+    }
+}
+
+/// Fast-boot session opener for the interactive TUI: validates `duckpack.toml` hygiene upfront
+/// (so TOML/secret errors still fail cleanly before entering the alternate screen) and opens the
+/// base DuckDB connection immediately, deferring `[[secrets]]` and `[[attach]]` mounting to the
+/// IDE's background worker so the terminal opens nearly instantaneously.
+pub fn open_explore_session_deferred(
+    project_dir: &Path,
+    env: Option<&str>,
+    spec: &TargetSpec,
+    explicit_db: Option<&str>,
+    requested_catalog: Option<&str>,
+    cleanup_quack_bridges: bool,
+) -> Result<OpenedExploreSession> {
+    // Always validate duckpack.toml syntax & secret hygiene BEFORE entering alternate screen
+    let config = crate::workspace::load_workspace_config(project_dir, env)?;
+    let use_workspace_mode =
+        crate::workspace::should_use_workspace_mode(project_dir, env, explicit_db);
+    let preferred_catalog = requested_catalog
+        .map(String::from)
+        .or_else(|| engine::resolve_project_catalog(project_dir, env));
+
+    let deferred = if config.secrets.is_empty() && config.attachments.is_empty() {
+        None
+    } else {
+        Some(crate::workspace::DeferredWorkspacePlan {
+            config,
+            requested_catalog: preferred_catalog.clone(),
+        })
+    };
+
+    if use_workspace_mode {
+        let conn = engine::open_duckdb_connection()?;
+        let display_db = match env {
+            Some(env_name) => format!("workspace [{}] (:memory:)", env_name),
+            None => "workspace (:memory:)".to_string(),
+        };
+        Ok(OpenedExploreSession {
+            conn,
+            display_db,
+            active_catalog: preferred_catalog,
+            ws_report: None,
+            deferred_workspace: deferred,
+        })
+    } else {
+        let conn = spec.connect()?;
+        if let Some(ref cat) = preferred_catalog {
+            let _ = conn.execute_batch(&format!("USE {};", quote_ident(cat)));
+        }
+        if cleanup_quack_bridges && (spec.is_quack || spec.db.starts_with("quack:")) {
+            engine::cleanup_orphaned_quack_bridges(&conn);
+        }
+        Ok(OpenedExploreSession {
+            conn,
+            display_db: spec.db.clone(),
+            active_catalog: preferred_catalog,
+            ws_report: None,
+            deferred_workspace: deferred,
         })
     }
 }

@@ -118,6 +118,7 @@ impl<'a> EditorTab<'a> {
     }
 
     pub(crate) fn apply_default_styling(textarea: &mut TextArea<'a>) {
+        textarea.set_tab_length(EDITOR_INDENT_WIDTH as u8);
         textarea.set_search_pattern(SQL_KEYWORD_PATTERN).unwrap_or(());
         textarea.set_search_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
         textarea.set_line_number_style(Style::default().fg(Color::DarkGray));
@@ -135,6 +136,188 @@ impl<'a> EditorTab<'a> {
     pub(crate) fn is_untitled_empty(&self) -> bool {
         self.active_file.is_none() && self.textarea.lines().join("").trim().is_empty()
     }
+}
+
+/// Standard SQL editor indentation width (4 spaces, matching SSMS and `sqlformat`).
+pub(crate) const EDITOR_INDENT_WIDTH: usize = 4;
+
+fn leading_dedent_count(line: &str) -> usize {
+    if line.starts_with('\t') {
+        1
+    } else {
+        line.chars()
+            .take(EDITOR_INDENT_WIDTH)
+            .take_while(|&c| c == ' ')
+            .count()
+    }
+}
+
+/// Handles `Tab` indentation in the SQL Editor (4-space soft tabs + multi-line block indent).
+/// - With a multi-line (or full-line) selection, indents all non-empty selected lines by 4 spaces
+///   and preserves the selection.
+/// - With a partial single-line selection or no selection, inserts spaces up to the next 4-space tab stop.
+pub(crate) fn indent_editor(textarea: &mut TextArea<'_>) -> bool {
+    if let Some(((s_row, s_col), (e_row, e_col))) = textarea.selection_range() {
+        let s_line_len = textarea
+            .lines()
+            .get(s_row)
+            .map(|l| l.chars().count())
+            .unwrap_or(0);
+        let is_block = s_row != e_row || (s_col == 0 && e_col >= s_line_len && e_col > 0);
+        if is_block {
+            let last_row = if e_row > s_row && e_col == 0 {
+                e_row - 1
+            } else {
+                e_row
+            };
+            let cursor_at_end = textarea.cursor() == (e_row, e_col);
+            let indent_str = " ".repeat(EDITOR_INDENT_WIDTH);
+            textarea.cancel_selection();
+
+            let mut indented_first = false;
+            let mut indented_last = false;
+            for row in s_row..=last_row {
+                let is_empty = textarea.lines().get(row).map(|l| l.is_empty()).unwrap_or(true);
+                if s_row < last_row && is_empty {
+                    continue;
+                }
+                textarea.move_cursor(CursorMove::Jump(row as u16, 0));
+                textarea.insert_str(&indent_str);
+                if row == s_row {
+                    indented_first = true;
+                }
+                if row == e_row {
+                    indented_last = true;
+                }
+            }
+
+            let new_s_col = if indented_first {
+                s_col + EDITOR_INDENT_WIDTH
+            } else {
+                s_col
+            };
+            let new_e_col = if e_row > last_row {
+                0
+            } else if indented_last {
+                e_col + EDITOR_INDENT_WIDTH
+            } else {
+                e_col
+            };
+
+            if cursor_at_end {
+                textarea.move_cursor(CursorMove::Jump(s_row as u16, new_s_col as u16));
+                textarea.start_selection();
+                textarea.move_cursor(CursorMove::Jump(e_row as u16, new_e_col as u16));
+            } else {
+                textarea.move_cursor(CursorMove::Jump(e_row as u16, new_e_col as u16));
+                textarea.start_selection();
+                textarea.move_cursor(CursorMove::Jump(s_row as u16, new_s_col as u16));
+            }
+            return true;
+        } else {
+            let spaces = EDITOR_INDENT_WIDTH - (s_col % EDITOR_INDENT_WIDTH);
+            textarea.insert_str(&" ".repeat(spaces));
+            return true;
+        }
+    }
+
+    let (_row, col) = textarea.cursor();
+    let spaces = EDITOR_INDENT_WIDTH - (col % EDITOR_INDENT_WIDTH);
+    textarea.insert_str(&" ".repeat(spaces));
+    true
+}
+
+/// Handles `Shift+Tab` (`BackTab`) unindentation in the SQL Editor.
+/// Removes up to 4 leading spaces (or 1 leading tab) from the current line or every selected line,
+/// preserving cursor/selection position.
+pub(crate) fn dedent_editor(textarea: &mut TextArea<'_>) -> bool {
+    if let Some(((s_row, s_col), (e_row, e_col))) = textarea.selection_range() {
+        let last_row = if e_row > s_row && e_col == 0 {
+            e_row - 1
+        } else {
+            e_row
+        };
+        let cursor_at_end = textarea.cursor() == (e_row, e_col);
+        textarea.cancel_selection();
+
+        let mut removed_first = 0usize;
+        let mut removed_last = 0usize;
+        let mut any_changed = false;
+
+        for row in s_row..=last_row {
+            let rem = textarea
+                .lines()
+                .get(row)
+                .map(|l| leading_dedent_count(l))
+                .unwrap_or(0);
+            if rem > 0 {
+                textarea.move_cursor(CursorMove::Jump(row as u16, 0));
+                for _ in 0..rem {
+                    textarea.delete_next_char();
+                }
+                any_changed = true;
+            }
+            if row == s_row {
+                removed_first = rem;
+            }
+            if row == e_row {
+                removed_last = rem;
+            }
+        }
+
+        let new_s_col = s_col.saturating_sub(removed_first);
+        let new_e_col = if e_row > last_row {
+            0
+        } else {
+            e_col.saturating_sub(removed_last)
+        };
+        if cursor_at_end {
+            textarea.move_cursor(CursorMove::Jump(s_row as u16, new_s_col as u16));
+            textarea.start_selection();
+            textarea.move_cursor(CursorMove::Jump(e_row as u16, new_e_col as u16));
+        } else {
+            textarea.move_cursor(CursorMove::Jump(e_row as u16, new_e_col as u16));
+            textarea.start_selection();
+            textarea.move_cursor(CursorMove::Jump(s_row as u16, new_s_col as u16));
+        }
+        return any_changed;
+    }
+
+    let (row, col) = textarea.cursor();
+    let rem = textarea
+        .lines()
+        .get(row)
+        .map(|l| leading_dedent_count(l))
+        .unwrap_or(0);
+    if rem == 0 {
+        return false;
+    }
+    textarea.move_cursor(CursorMove::Jump(row as u16, 0));
+    for _ in 0..rem {
+        textarea.delete_next_char();
+    }
+    textarea.move_cursor(CursorMove::Jump(row as u16, col.saturating_sub(rem) as u16));
+    true
+}
+
+/// Inserts a newline while preserving the current line's leading indentation (up to cursor column).
+pub(crate) fn insert_auto_indented_newline(textarea: &mut TextArea<'_>) -> bool {
+    let (row, col) = textarea.cursor();
+    let indent: String = textarea
+        .lines()
+        .get(row)
+        .map(|l| {
+            l.chars()
+                .take(col)
+                .take_while(|&c| c == ' ' || c == '\t')
+                .collect()
+        })
+        .unwrap_or_default();
+    textarea.insert_newline();
+    if !indent.is_empty() {
+        textarea.insert_str(&indent);
+    }
+    true
 }
 
 /// Dynamically calculates the required vertical height of the status bar pane
