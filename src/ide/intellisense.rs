@@ -44,6 +44,7 @@ pub(crate) enum CompletionKind {
     Snippet,
     JoinCondition,
     Value,
+    QuickFix,
     Hint,
 }
 
@@ -65,9 +66,25 @@ impl CompletionKind {
             CompletionKind::Snippet => ("⚡", Color::Cyan),
             CompletionKind::JoinCondition => ("🔗", Color::LightGreen),
             CompletionKind::Value => ("VL", Color::LightYellow),
+            CompletionKind::QuickFix => ("🔧", Color::LightRed),
             CompletionKind::Hint => ("ℹ️", Color::DarkGray),
         }
     }
+}
+
+/// Live pre-execution syntax / binder diagnostic produced by debounced background `conn.prepare()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SqlDiagnostic {
+    /// 0-based editor row where the error occurs.
+    pub(crate) row: usize,
+    /// 0-based character column in `row`.
+    pub(crate) col: usize,
+    /// Concise single-line error message for the inline diagnostics strip.
+    pub(crate) message: String,
+    /// Offending token in the editor (highlighted in red underline and replaced by quick-fixes).
+    pub(crate) bad_token: Option<String>,
+    /// Ranked quick-fix replacements (from DuckDB `Candidate bindings` / `Did you mean` + `strsim`).
+    pub(crate) fixes: Vec<String>,
 }
 
 /// A single ranked IntelliSense suggestion item.
@@ -171,6 +188,53 @@ impl IntellisenseState {
 
     pub(crate) fn selected_item(&self) -> Option<&CompletionItem> {
         self.items.get(self.selected_index)
+    }
+
+    /// Opens the IntelliSense popup pre-populated with ranked quick-fixes for `diag` (`Alt+.`).
+    pub(crate) fn open_quick_fixes(&mut self, diag: &SqlDiagnostic) -> bool {
+        if diag.fixes.is_empty() {
+            return false;
+        }
+        let bad_label = diag.bad_token.as_deref().unwrap_or("typo");
+        let replace_len = diag
+            .bad_token
+            .as_deref()
+            .map(|s| s.chars().count())
+            .unwrap_or(0);
+        self.items = diag
+            .fixes
+            .iter()
+            .enumerate()
+            .map(|(idx, fix)| {
+                let insert_text = if fix.contains('.') {
+                    fix.split('.')
+                        .map(quote_if_needed)
+                        .collect::<Vec<_>>()
+                        .join(".")
+                } else {
+                    quote_if_needed(fix)
+                };
+                CompletionItem {
+                    label: fix.clone(),
+                    insert_text,
+                    cursor_back: 0,
+                    kind: CompletionKind::QuickFix,
+                    detail: format!("fix '{}'", bad_label),
+                    footer: format!(
+                        "Quick-fix: replace '{}' → '{}' (Enter/Tab to apply)",
+                        bad_label, fix
+                    ),
+                    score: idx as i32,
+                    is_hint: false,
+                }
+            })
+            .collect();
+        self.replace_len = replace_len;
+        self.selected_index = 0;
+        self.scroll_offset = 0;
+        self.user_navigated = true;
+        self.is_open = true;
+        true
     }
 
     /// Refreshes IntelliSense candidates for the current editor lines & cursor position.
@@ -577,6 +641,8 @@ pub(crate) struct StatementSpan {
     pub(crate) index: usize,
     /// Total number of non-empty SQL statements in the editor tab.
     pub(crate) total: usize,
+    /// 0-based editor row where the trimmed statement begins.
+    pub(crate) start_row: usize,
     /// Clean trimmed SQL text of the statement under the cursor.
     pub(crate) sql: String,
 }
@@ -716,12 +782,397 @@ pub(crate) fn statement_span_at_cursor(
     }
 
     let (s, e) = spans[chosen_idx];
-    let sql = full[s..e].trim().to_string();
+    let raw_slice = &full[s..e];
+    let leading_ws = raw_slice.len().saturating_sub(raw_slice.trim_start().len());
+    let start_row = full[..s + leading_ws].bytes().filter(|&b| b == b'\n').count();
+    let sql = raw_slice.trim().to_string();
     Some(StatementSpan {
         index: chosen_idx + 1,
         total,
+        start_row,
         sql,
     })
+}
+
+/// Strict safety & performance guardrail for debounced background `conn.prepare()` live linting.
+/// Allows ONLY read-only query statements and rejects anything touching S3/HTTP/remote passthroughs
+/// or unattached lazy/failed workspace catalogs.
+pub(crate) fn is_safe_for_live_prepare(
+    sql: &str,
+    pending_attachments: &[PendingWorkspaceNode],
+    failed_attachments: &[FailedAttachment],
+) -> bool {
+    let tokens = tokenize_sql_light(sql);
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    let first_up = first.to_ascii_uppercase();
+    let is_read_only_start = matches!(
+        first_up.as_str(),
+        "SELECT" | "WITH" | "FROM" | "VALUES" | "PIVOT" | "UNPIVOT"
+    );
+    let is_known_mutating = matches!(
+        first_up.as_str(),
+        "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "MERGE"
+            | "CREATE"
+            | "DROP"
+            | "ALTER"
+            | "TRUNCATE"
+            | "COPY"
+            | "ATTACH"
+            | "DETACH"
+            | "USE"
+            | "SET"
+            | "RESET"
+            | "LOAD"
+            | "INSTALL"
+            | "EXPORT"
+            | "IMPORT"
+            | "CALL"
+            | "PRAGMA"
+            | "CHECKPOINT"
+            | "VACUUM"
+            | "BEGIN"
+            | "COMMIT"
+            | "ROLLBACK"
+            | "GRANT"
+            | "REVOKE"
+            | "COMMENT"
+            | "FORCE"
+            | "EXPLAIN"
+            | "DESCRIBE"
+            | "SUMMARIZE"
+            | "SHOW"
+    );
+    let is_typo_of_read_only = !is_known_mutating
+        && tokens.len() >= 2
+        && ["SELECT", "WITH", "FROM", "VALUES", "PIVOT", "UNPIVOT"]
+            .iter()
+            .any(|kw| strsim::jaro_winkler(&first_up, kw) >= 0.80);
+    if !is_read_only_start && !is_typo_of_read_only {
+        return false;
+    }
+
+    let low = sql.to_ascii_lowercase();
+    for forbidden in [
+        "s3://",
+        "r2://",
+        "gcs://",
+        "gs://",
+        "az://",
+        "abfss://",
+        "http://",
+        "https://",
+        "read_parquet",
+        "read_csv",
+        "read_json",
+        "read_ndjson",
+        "parquet_scan",
+        "glob(",
+        "mssql_scan",
+        "mssql_exec",
+        "postgres_query",
+        "mysql_query",
+        "sqlite_query",
+        ".query(",
+        "@remote",
+    ] {
+        if low.contains(forbidden) {
+            return false;
+        }
+    }
+
+    // Avoid false "Catalog does not exist" errors when statement references a lazy/connecting/offline catalog
+    for p in pending_attachments {
+        let al = p.entry.alias.to_ascii_lowercase();
+        if tokens.iter().any(|t| unquote_ident(t).eq_ignore_ascii_case(&al)) {
+            return false;
+        }
+    }
+    for f in failed_attachments {
+        let al = f.alias.to_ascii_lowercase();
+        if tokens.iter().any(|t| unquote_ident(t).eq_ignore_ascii_case(&al)) {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn extract_quoted_after(haystack: &str, marker: &str) -> Option<String> {
+    let idx = haystack.find(marker)?;
+    let rest = &haystack[idx + marker.len()..];
+    let open = rest.find('"')?;
+    let after = &rest[open + 1..];
+    let close = after.find('"')?;
+    let tok = after[..close].trim();
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok.to_string())
+    }
+}
+
+fn extract_word_at(line: &str, col: usize) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let idx = col.min(chars.len().saturating_sub(1));
+    let mut start = idx;
+    while start > 0 && (chars[start - 1].is_alphanumeric() || chars[start - 1] == '_') {
+        start -= 1;
+    }
+    let mut end = idx;
+    while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
+        end += 1;
+    }
+    if end > start {
+        let w: String = chars[start..end].iter().collect();
+        if !w.is_empty() {
+            return Some(w);
+        }
+    }
+    None
+}
+
+/// Parses a DuckDB `prepare()` error string into a structured `SqlDiagnostic` with exact editor
+/// `(row, col)`, concise headline, offending token, and ranked quick-fix candidates combining
+/// DuckDB's `Candidate bindings` / `Did you mean` with `strsim::jaro_winkler` typo matching.
+pub(crate) fn parse_duckdb_diagnostic(
+    err_str: &str,
+    stmt_start_row: usize,
+    editor_lines: &[String],
+    meta: &ExplorerMetadata,
+    functions: &[FunctionMeta],
+    target_db: &str,
+) -> SqlDiagnostic {
+    let mut rel_line: usize = 1;
+    let mut col: usize = 0;
+
+    // 1. Parse DuckDB `LINE N:\n<sql>\n   ^` caret position (most accurate for Binder/Parser errors)
+    let err_lines: Vec<&str> = err_str.lines().collect();
+    for (idx, l) in err_lines.iter().enumerate() {
+        let trimmed = l.trim();
+        if let Some(rest) = trimmed.strip_prefix("LINE ") {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<usize>() {
+                rel_line = n.max(1);
+                if let Some(caret_line) = err_lines.get(idx + 2) {
+                    if let Some(caret_col) = caret_line.find('^') {
+                        col = caret_col;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    // Fallback: PEG parser `line N, column M`
+    if col == 0 {
+        let low = err_str.to_ascii_lowercase();
+        if let Some(li) = low.find("line ") {
+            let rest = &low[li + 5..];
+            let ldigits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = ldigits.parse::<usize>() {
+                rel_line = n.max(1);
+                let after = &rest[ldigits.len()..];
+                if let Some(ci) = after.find("col") {
+                    let cstr = after[ci + 3..]
+                        .trim_start_matches("umn")
+                        .trim_start_matches(|c: char| c.is_whitespace() || c == ':');
+                    let cdigits: String = cstr.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if let Ok(c) = cdigits.parse::<usize>() {
+                        col = c.saturating_sub(1);
+                    }
+                }
+            }
+        }
+    }
+
+    let row = (stmt_start_row + rel_line.saturating_sub(1))
+        .min(editor_lines.len().saturating_sub(1));
+
+    // 2. Extract offending token
+    let mut bad_token = extract_quoted_after(err_str, "Referenced column ")
+        .or_else(|| extract_quoted_after(err_str, "syntax error at or near "))
+        .or_else(|| extract_quoted_after(err_str, "Ambiguous reference to column name "));
+
+    if bad_token.is_none() {
+        for marker in [
+            "Table with name ",
+            "Scalar Function with name ",
+            "Table Function with name ",
+            "Catalog with name ",
+            "Schema with name ",
+        ] {
+            if let Some(idx) = err_str.find(marker) {
+                let rest = &err_str[idx + marker.len()..];
+                let tok: String = rest
+                    .trim_start_matches('"')
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
+                    .collect();
+                if !tok.is_empty() {
+                    bad_token = Some(tok);
+                    break;
+                }
+            }
+        }
+    }
+
+    if bad_token.is_none() {
+        if let Some(line_str) = editor_lines.get(row) {
+            bad_token = extract_word_at(line_str, col);
+        }
+    }
+
+    // Refine exact token column on `row` so Jump (F8) and Quick-fix (Alt+.) land cleanly on `bad_token`
+    if let (Some(tok), Some(line_str)) = (&bad_token, editor_lines.get(row)) {
+        if !line_str
+            .chars()
+            .skip(col)
+            .take(tok.chars().count())
+            .collect::<String>()
+            .eq_ignore_ascii_case(tok)
+        {
+            if let Some(byte_pos) = line_str
+                .to_ascii_lowercase()
+                .find(&tok.to_ascii_lowercase())
+            {
+                col = line_str[..byte_pos].chars().count();
+            }
+        }
+    }
+
+    // 3. Collect ranked quick-fix suggestions
+    let mut fixes: Vec<String> = Vec::new();
+    let mut push_fix = |cand: &str| {
+        let clean = cand.trim().trim_matches('"').trim_matches('\'');
+        if clean.is_empty() {
+            return;
+        }
+        // If DuckDB returns `orders.ClientID` for an unqualified bad token `client_id`, suggest `ClientID`
+        let effective = if bad_token
+            .as_deref()
+            .map(|b| !b.contains('.'))
+            .unwrap_or(true)
+            && clean.contains('.')
+        {
+            clean.rsplit('.').next().unwrap_or(clean)
+        } else {
+            clean
+        };
+        if !fixes.iter().any(|f| f.eq_ignore_ascii_case(effective)) {
+            fixes.push(effective.to_string());
+        }
+    };
+
+    // Source A: DuckDB `Candidate bindings: "ClientID", "order_id"`
+    if let Some(ci) = err_str.find("Candidate bindings:") {
+        let rest = &err_str[ci + "Candidate bindings:".len()..];
+        let line_only = rest.lines().next().unwrap_or(rest);
+        for part in line_only.split(',') {
+            push_fix(part);
+        }
+    }
+
+    // Source B: DuckDB `Did you mean "orders"?` / `Candidate functions: ...`
+    if let Some(di) = err_str.find("Did you mean ") {
+        let rest = &err_str[di + "Did you mean ".len()..];
+        let line_only = rest.lines().next().unwrap_or(rest).trim_end_matches('?');
+        for part in line_only.split(',') {
+            push_fix(part.trim_end_matches('?'));
+        }
+    }
+
+    // Source C: Local `strsim::jaro_winkler` fuzzy typo matcher against catalog / functions / keywords
+    if let Some(ref bad) = bad_token {
+        let bad_low = bad.to_ascii_lowercase();
+        let err_low = err_str.to_ascii_lowercase();
+        let mut scored: Vec<(f64, String)> = Vec::new();
+
+        if err_low.contains("column") {
+            for c in &meta.columns {
+                let sim = strsim::jaro_winkler(&bad_low, &c.name.to_ascii_lowercase());
+                let bonus = if c.database.eq_ignore_ascii_case(target_db) {
+                    0.03
+                } else {
+                    0.0
+                };
+                if sim >= 0.72 {
+                    scored.push((sim + bonus, c.name.clone()));
+                }
+            }
+        } else if err_low.contains("table") || err_low.contains("catalog") {
+            for db in &meta.databases {
+                let db_bonus = if db.name.eq_ignore_ascii_case(target_db) {
+                    0.03
+                } else {
+                    0.0
+                };
+                for t in &db.tables {
+                    let sim = strsim::jaro_winkler(&bad_low, &t.name.to_ascii_lowercase());
+                    if sim >= 0.72 {
+                        scored.push((sim + db_bonus, t.display_name()));
+                    }
+                }
+                for v in &db.views {
+                    let sim = strsim::jaro_winkler(&bad_low, &v.name.to_ascii_lowercase());
+                    if sim >= 0.72 {
+                        scored.push((sim + db_bonus, v.display_name()));
+                    }
+                }
+            }
+        } else if err_low.contains("function") {
+            for f in functions {
+                let sim = strsim::jaro_winkler(&bad_low, &f.name.to_ascii_lowercase());
+                if sim >= 0.75 {
+                    scored.push((sim, f.name.clone()));
+                }
+            }
+        } else if err_low.contains("syntax error") {
+            for &kw in CLAUSE_AND_EXPR_KEYWORDS.iter().chain(STATEMENT_KEYWORDS.iter()) {
+                if !kw.contains(' ') {
+                    let sim = strsim::jaro_winkler(&bad_low, &kw.to_ascii_lowercase());
+                    if sim >= 0.78 {
+                        scored.push((sim, kw.to_string()));
+                    }
+                }
+            }
+        }
+
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        for (_, cand) in scored.into_iter().take(6) {
+            push_fix(&cand);
+        }
+    }
+    fixes.truncate(5);
+
+    // 4. Concise single-line error headline (strip verbose `LINE N:` / `Candidate bindings:` boilerplate)
+    let first_line = err_str
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("SQL syntax or binding error");
+    let clean_msg = first_line
+        .strip_prefix("Binder Error: ")
+        .or_else(|| first_line.strip_prefix("Parser Error: "))
+        .or_else(|| first_line.strip_prefix("Catalog Error: "))
+        .or_else(|| first_line.strip_prefix("Conversion Error: "))
+        .unwrap_or(first_line)
+        .to_string();
+
+    SqlDiagnostic {
+        row,
+        col,
+        message: clean_msg,
+        bad_token,
+        fixes,
+    }
 }
 
 /// Isolates the `;`-delimited SQL statement containing `(cursor_row, cursor_col)` and returns

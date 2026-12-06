@@ -743,6 +743,12 @@ pub fn run_ide_loop_with_deferred_workspace(
     let mut intellisense = intellisense::IntellisenseState::new();
     let mut column_value_cache = intellisense::ColumnValueCache::new();
     let mut sampling_value_keys: HashSet<(String, String, String, String)> = HashSet::new();
+    let mut live_lint_enabled: bool = true;
+    let mut lint_generation: u64 = 0;
+    let mut lint_dirty_since: Option<Instant> = None;
+    let mut lint_in_flight_gen: Option<u64> = None;
+    let mut active_diagnostic: Option<(usize, intellisense::SqlDiagnostic)> = None;
+    let mut last_lint_context: (usize, String) = (0, String::new());
     let mut refreshing_catalogs: HashSet<String> = HashSet::new();
     let mut ws_spinner_frame: usize = 0;
     let mut column_cache = ExplorerColumnCache::new();
@@ -972,6 +978,7 @@ pub fn run_ide_loop_with_deferred_workspace(
     }
 
     let mut current_editor_rect = Rect::default();
+    let mut current_diag_strip_rect = Rect::default();
     let mut current_editor_run_stmt_cols: Option<(u16, u16)> = None;
     let mut current_editor_run_all_cols: (u16, u16) = (0, 0);
     let mut current_explorer_rect = Rect::default();
@@ -1019,6 +1026,12 @@ pub fn run_ide_loop_with_deferred_workspace(
                     }
                     if let Some(ref err_str) = outcome.error_for_highlight {
                         handle_sql_error_position(&mut target_tab.textarea, err_str);
+                    } else if active_diagnostic
+                        .as_ref()
+                        .map(|(ti, _)| *ti == tab_idx)
+                        .unwrap_or(false)
+                    {
+                        active_diagnostic = None;
                     }
                     status_msg = if tab_idx != active_tab_index {
                         format!("[Tab {}] {}", tab_idx + 1, outcome.status_msg)
@@ -1166,6 +1179,9 @@ pub fn run_ide_loop_with_deferred_workspace(
                             );
                         }
                     }
+                    if live_lint_enabled {
+                        lint_dirty_since = Some(Instant::now());
+                    }
                     ws_ui_dirty = true;
                 }
                 execution::WorkspaceAttachEvent::ColumnsWarmed {
@@ -1177,10 +1193,38 @@ pub fn run_ide_loop_with_deferred_workspace(
                     merge_dictionary_terms(&mut meta, terms);
                     merge_column_metadata(&mut meta, &db_name, columns);
                     merge_foreign_keys(&mut meta, &db_name, foreign_keys);
+                    if live_lint_enabled && active_diagnostic.is_some() {
+                        lint_dirty_since = Some(Instant::now());
+                    }
                 }
                 execution::WorkspaceAttachEvent::FunctionsLoaded { functions } => {
                     duckdb_functions = functions;
                     ws_functions_in_flight = false;
+                }
+                execution::WorkspaceAttachEvent::SqlValidated {
+                    generation,
+                    tab_index,
+                    stmt_start_row,
+                    error,
+                } => {
+                    if generation == lint_generation {
+                        lint_in_flight_gen = None;
+                        if tab_index == active_tab_index && live_lint_enabled {
+                            if let Some(err_str) = error {
+                                let diag = intellisense::parse_duckdb_diagnostic(
+                                    &err_str,
+                                    stmt_start_row,
+                                    tabs[tab_index].textarea.lines(),
+                                    &meta,
+                                    &duckdb_functions,
+                                    &tabs[tab_index].target_database,
+                                );
+                                active_diagnostic = Some((tab_index, diag));
+                            } else {
+                                active_diagnostic = None;
+                            }
+                        }
+                    }
                 }
                 execution::WorkspaceAttachEvent::ColumnValuesSampled { cache_key, values } => {
                     sampling_value_keys.remove(&cache_key);
@@ -1349,6 +1393,61 @@ pub fn run_ide_loop_with_deferred_workspace(
                 }
             } else if !explorer_items.is_empty() {
                 explorer_state.select(Some(0));
+            }
+        }
+
+        // 1c. Detect any tab or target-database switch (F2, Explorer DB click, tab click, Ctrl+A, etc.)
+        //     and immediately clear stale diagnostics + trigger a fast re-validate on the new context.
+        let current_lint_ctx = (
+            active_tab_index,
+            tabs[active_tab_index].target_database.clone(),
+        );
+        if current_lint_ctx != last_lint_context {
+            last_lint_context = current_lint_ctx;
+            active_diagnostic = None;
+            lint_generation = lint_generation.wrapping_add(1);
+            lint_in_flight_gen = None;
+            if live_lint_enabled {
+                lint_dirty_since = Some(
+                    Instant::now()
+                        .checked_sub(Duration::from_millis(350))
+                        .unwrap_or_else(Instant::now),
+                );
+            }
+        }
+
+        // 1d. Debounced (~400ms idle) live SQL syntax & binder diagnostics via background conn.prepare()
+        if live_lint_enabled
+            && active_bg_query.is_none()
+            && lint_dirty_since
+                .map(|t| t.elapsed() >= Duration::from_millis(400))
+                .unwrap_or(false)
+        {
+            lint_dirty_since = None;
+            let cur = tabs[active_tab_index].textarea.cursor();
+            let lines = tabs[active_tab_index].textarea.lines();
+            if let Some(span) = intellisense::statement_span_at_cursor(lines, cur.0, cur.1) {
+                if intellisense::is_safe_for_live_prepare(
+                    &span.sql,
+                    &pending_attachments,
+                    &failed_attachments,
+                ) {
+                    if let Some(worker) = ws_attach_worker.as_ref() {
+                        lint_generation = lint_generation.wrapping_add(1);
+                        lint_in_flight_gen = Some(lint_generation);
+                        let _ = worker.send(execution::WorkspaceAttachCmd::ValidateSql {
+                            generation: lint_generation,
+                            tab_index: active_tab_index,
+                            target_database: tabs[active_tab_index].target_database.clone(),
+                            stmt_start_row: span.start_row,
+                            sql: span.sql,
+                        });
+                    }
+                } else {
+                    active_diagnostic = None;
+                }
+            } else {
+                active_diagnostic = None;
             }
         }
 
@@ -1695,14 +1794,41 @@ pub fn run_ide_loop_with_deferred_workspace(
                 format!(" Editor [{}{}] [F2: Switch DB] ", file_display, dirty)
             };
 
+            let tab_diag = active_diagnostic
+                .as_ref()
+                .filter(|(ti, _)| *ti == active_tab_index)
+                .map(|(_, d)| d);
+            let (editor_area, diag_area_opt) = if tab_diag.is_some() && right_chunks[1].height >= 6 {
+                let split = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Min(5), Constraint::Length(1)])
+                    .split(right_chunks[1]);
+                (split[0], Some(split[1]))
+            } else {
+                (right_chunks[1], None)
+            };
+
             let sql_keywords = SQL_KEYWORD_PATTERN;
             if active_tab.textarea.is_selecting() {
                 active_tab.textarea.set_search_pattern("a^").unwrap_or(());
+            } else if let Some(tok) = tab_diag.and_then(|d| d.bad_token.as_deref()) {
+                let pat = format!(r"(?i)\b{}\b", regex::escape(tok));
+                active_tab.textarea.set_search_pattern(&pat).unwrap_or(());
+                active_tab.textarea.set_search_style(
+                    Style::default()
+                        .fg(Color::Red)
+                        .add_modifier(Modifier::UNDERLINED | Modifier::BOLD),
+                );
             } else {
                 active_tab
                     .textarea
                     .set_search_pattern(sql_keywords)
                     .unwrap_or(());
+                active_tab.textarea.set_search_style(
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                );
             }
 
             let editor_border_style = if focus == FocusPane::Editor {
@@ -1722,7 +1848,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                     let stmt_btn = format!(" ▶ Stmt {}/{} (F9) ", sp.index, sp.total);
                     let sep = "|";
                     let all_btn = " ▶ Run All (F5) ";
-                    let right_edge = right_chunks[1].right().saturating_sub(1);
+                    let right_edge = editor_area.right().saturating_sub(1);
                     let all_w = all_btn.chars().count() as u16;
                     let sep_w = sep.chars().count() as u16;
                     let stmt_w = stmt_btn.chars().count() as u16;
@@ -1744,7 +1870,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                     .alignment(Alignment::Right)
                 } else {
                     let run_btn = " ▶ Run (F5) ";
-                    let right_edge = right_chunks[1].right().saturating_sub(1);
+                    let right_edge = editor_area.right().saturating_sub(1);
                     let run_w = run_btn.chars().count() as u16;
                     current_editor_run_all_cols = (right_edge.saturating_sub(run_w), right_edge);
                     current_editor_run_stmt_cols = None;
@@ -1752,7 +1878,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                 }
             } else {
                 let run_btn = " ▶ Run (F5) ";
-                let right_edge = right_chunks[1].right().saturating_sub(1);
+                let right_edge = editor_area.right().saturating_sub(1);
                 let run_w = run_btn.chars().count() as u16;
                 current_editor_run_all_cols = (right_edge.saturating_sub(run_w), right_edge);
                 current_editor_run_stmt_cols = None;
@@ -1772,8 +1898,56 @@ pub fn run_ide_loop_with_deferred_workspace(
                     .title_bottom(run_right_line)
                     .border_style(editor_border_style),
             );
-            f.render_widget(&active_tab.textarea, right_chunks[1]);
-            current_editor_rect = right_chunks[1];
+            f.render_widget(&active_tab.textarea, editor_area);
+            current_editor_rect = editor_area;
+
+            if let (Some(diag), Some(diag_area)) = (tab_diag, diag_area_opt) {
+                let right_hint = if let Some(first_fix) = diag.fixes.first() {
+                    format!("  |  🔧 Fix (Alt+.): {}  |  Jump (F8) ", first_fix)
+                } else {
+                    "  |  Jump (F8) ".to_string()
+                };
+                let prefix = format!(" ⚠ Ln {}:{} — ", diag.row + 1, diag.col + 1);
+                let avail_msg = (diag_area.width as usize)
+                    .saturating_sub(prefix.chars().count() + right_hint.chars().count());
+                let msg_trunc: String = if diag.message.chars().count() > avail_msg {
+                    if avail_msg > 1 {
+                        format!(
+                            "{}…",
+                            diag.message
+                                .chars()
+                                .take(avail_msg.saturating_sub(1))
+                                .collect::<String>()
+                        )
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    diag.message.clone()
+                };
+                let diag_line = Line::from(vec![
+                    Span::styled(
+                        prefix,
+                        Style::default()
+                            .fg(Color::LightRed)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(msg_trunc, Style::default().fg(Color::White)),
+                    Span::styled(
+                        right_hint,
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]);
+                f.render_widget(
+                    Paragraph::new(diag_line).style(Style::default().bg(Color::Rgb(55, 18, 18))),
+                    diag_area,
+                );
+                current_diag_strip_rect = diag_area;
+            } else {
+                current_diag_strip_rect = Rect::default();
+            }
 
             // Results Pane
             let results_border_style = if focus == FocusPane::Results {
@@ -2088,6 +2262,8 @@ pub fn run_ide_loop_with_deferred_workspace(
             || ws_functions_in_flight
             || !refreshing_catalogs.is_empty()
             || !sampling_value_keys.is_empty()
+            || lint_dirty_since.is_some()
+            || lint_in_flight_gen.is_some()
         {
             if event::poll(Duration::from_millis(80))? {
                 event::read()?
@@ -2135,6 +2311,11 @@ pub fn run_ide_loop_with_deferred_workspace(
                                     &mut intellisense,
                                 ) {
                                     status_msg = msg;
+                                } else {
+                                    active_diagnostic = None;
+                                    if live_lint_enabled {
+                                        lint_dirty_since = Some(Instant::now());
+                                    }
                                 }
                             }
                             continue;
@@ -2191,6 +2372,46 @@ pub fn run_ide_loop_with_deferred_workspace(
                                     status_msg = format!("📋 [Copied] {}", status_msg);
                                 }
                             }
+                        }
+                    } else if current_diag_strip_rect.height > 0
+                        && mouse.row >= current_diag_strip_rect.top()
+                        && mouse.row < current_diag_strip_rect.bottom()
+                        && mouse.column >= current_diag_strip_rect.left()
+                        && mouse.column < current_diag_strip_rect.right()
+                    {
+                        if let Some((_, diag)) = active_diagnostic
+                            .as_ref()
+                            .filter(|(ti, _)| *ti == active_tab_index)
+                        {
+                            focus = FocusPane::Editor;
+                            if !diag.fixes.is_empty() {
+                                let end_col = diag.col
+                                    + diag
+                                        .bad_token
+                                        .as_deref()
+                                        .map(|s| s.chars().count())
+                                        .unwrap_or(0);
+                                tabs[active_tab_index]
+                                    .textarea
+                                    .move_cursor(tui_textarea::CursorMove::Jump(
+                                        diag.row as u16,
+                                        end_col as u16,
+                                    ));
+                                intellisense.open_quick_fixes(diag);
+                            } else {
+                                tabs[active_tab_index]
+                                    .textarea
+                                    .move_cursor(tui_textarea::CursorMove::Jump(
+                                        diag.row as u16,
+                                        diag.col as u16,
+                                    ));
+                            }
+                            status_msg = format!(
+                                "⚠ Ln {}:{} — {}",
+                                diag.row + 1,
+                                diag.col + 1,
+                                diag.message
+                            );
                         }
                     } else if mouse.row == current_editor_rect.bottom().saturating_sub(1) {
                         if let Some((stmt_start, stmt_end)) = current_editor_run_stmt_cols {
@@ -2536,6 +2757,11 @@ pub fn run_ide_loop_with_deferred_workspace(
                     export_modal.paste_text(&pasted_text);
                 } else if focus == FocusPane::Editor {
                     tabs[active_tab_index].textarea.insert_str(&pasted_text);
+                    tabs[active_tab_index].is_dirty = true;
+                    active_diagnostic = None;
+                    if live_lint_enabled {
+                        lint_dirty_since = Some(Instant::now());
+                    }
                 }
             }
             Event::Key(key) => {
@@ -3030,8 +3256,42 @@ pub fn run_ide_loop_with_deferred_workspace(
                         intellisense.close();
                         execute_current_statement = true;
                     }
+                    if key.code == KeyCode::F(8) {
+                        if let Some((_, diag)) = active_diagnostic
+                            .as_ref()
+                            .filter(|(ti, _)| *ti == active_tab_index)
+                        {
+                            focus = FocusPane::Editor;
+                            intellisense.close();
+                            tabs[active_tab_index]
+                                .textarea
+                                .move_cursor(tui_textarea::CursorMove::Jump(
+                                    diag.row as u16,
+                                    diag.col as u16,
+                                ));
+                            status_msg = if let Some(first_fix) = diag.fixes.first() {
+                                format!(
+                                    "⚠ Ln {}:{} — {} (Alt+. to quick-fix → {})",
+                                    diag.row + 1,
+                                    diag.col + 1,
+                                    diag.message,
+                                    first_fix
+                                )
+                            } else {
+                                format!(
+                                    "⚠ Ln {}:{} — {}",
+                                    diag.row + 1,
+                                    diag.col + 1,
+                                    diag.message
+                                )
+                            };
+                        } else {
+                            status_msg = "✓ No active SQL diagnostics in this tab.".to_string();
+                        }
+                        continue;
+                    }
 
-                    // Global Alt shortcuts for explorer resizing
+                    // Global Alt shortcuts for explorer resizing & IntelliSense/Diagnostics
                     if key.modifiers.contains(KeyModifiers::ALT) {
                         if key.code == KeyCode::Char('w') || key.code == KeyCode::Char('W') {
                             explorer_width_percent = match explorer_width_percent {
@@ -3057,6 +3317,63 @@ pub fn run_ide_loop_with_deferred_workspace(
                         } else if key.code == KeyCode::Enter {
                             intellisense.close();
                             execute_current_statement = true;
+                        } else if key.code == KeyCode::Char('.') {
+                            if let Some((_, diag)) = active_diagnostic
+                                .as_ref()
+                                .filter(|(ti, _)| *ti == active_tab_index)
+                            {
+                                focus = FocusPane::Editor;
+                                if !diag.fixes.is_empty() {
+                                    let end_col = diag.col
+                                        + diag
+                                            .bad_token
+                                            .as_deref()
+                                            .map(|s| s.chars().count())
+                                            .unwrap_or(0);
+                                    tabs[active_tab_index]
+                                        .textarea
+                                        .move_cursor(tui_textarea::CursorMove::Jump(
+                                            diag.row as u16,
+                                            end_col as u16,
+                                        ));
+                                    intellisense.open_quick_fixes(diag);
+                                    status_msg = format!(
+                                        "🔧 Quick-fix for '{}' — press Enter/Tab to apply",
+                                        diag.bad_token.as_deref().unwrap_or("error")
+                                    );
+                                } else {
+                                    tabs[active_tab_index]
+                                        .textarea
+                                        .move_cursor(tui_textarea::CursorMove::Jump(
+                                            diag.row as u16,
+                                            diag.col as u16,
+                                        ));
+                                    status_msg = format!(
+                                        "⚠ Ln {}:{} — {} (no automatic fix available)",
+                                        diag.row + 1,
+                                        diag.col + 1,
+                                        diag.message
+                                    );
+                                }
+                            } else {
+                                status_msg = "✓ No active SQL diagnostics to fix.".to_string();
+                            }
+                            continue;
+                        } else if key.code == KeyCode::Char('l') || key.code == KeyCode::Char('L') {
+                            live_lint_enabled = !live_lint_enabled;
+                            if !live_lint_enabled {
+                                active_diagnostic = None;
+                                lint_dirty_since = None;
+                                lint_in_flight_gen = None;
+                            } else {
+                                lint_dirty_since = Some(Instant::now());
+                            }
+                            status_msg = if live_lint_enabled {
+                                "Live SQL diagnostics: ON (Alt+L to toggle)".to_string()
+                            } else {
+                                "Live SQL diagnostics: OFF (Alt+L to toggle)".to_string()
+                            };
+                            continue;
                         } else if key.code == KeyCode::Char('i') || key.code == KeyCode::Char('I') {
                             intellisense.auto_enabled = !intellisense.auto_enabled;
                             if !intellisense.auto_enabled {
@@ -3097,6 +3414,11 @@ pub fn run_ide_loop_with_deferred_workspace(
                                 &mut intellisense,
                             ) {
                                 status_msg = msg;
+                            } else {
+                                active_diagnostic = None;
+                                if live_lint_enabled {
+                                    lint_dirty_since = Some(Instant::now());
+                                }
                             }
                             continue;
                         }
@@ -3171,6 +3493,10 @@ pub fn run_ide_loop_with_deferred_workspace(
                     {
                         intellisense.close();
                         active_tab_index = (active_tab_index + 1) % tabs.len();
+                        active_diagnostic = None;
+                        if live_lint_enabled {
+                            lint_dirty_since = Some(Instant::now());
+                        }
                     }
                     if key.code == KeyCode::Char('p')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -3180,6 +3506,10 @@ pub fn run_ide_loop_with_deferred_workspace(
                             active_tab_index = tabs.len() - 1;
                         } else {
                             active_tab_index -= 1;
+                        }
+                        active_diagnostic = None;
+                        if live_lint_enabled {
+                            lint_dirty_since = Some(Instant::now());
                         }
                     }
 
@@ -3217,6 +3547,11 @@ pub fn run_ide_loop_with_deferred_workspace(
                         if let Some(text) = get_clipboard_text(&mut os_clipboard) {
                             let active_tab = &mut tabs[active_tab_index];
                             active_tab.textarea.insert_str(&text);
+                            active_tab.is_dirty = true;
+                            active_diagnostic = None;
+                            if live_lint_enabled {
+                                lint_dirty_since = Some(Instant::now());
+                            }
                             status_msg = "Pasted from clipboard".to_string();
                         }
                         continue;
@@ -4033,6 +4368,30 @@ pub fn run_ide_loop_with_deferred_workspace(
                             if key.code == KeyCode::Char(' ')
                                 && key.modifiers.contains(KeyModifiers::CONTROL)
                             {
+                                // If cursor sits on an active diagnostic's broken token, offer Quick-Fixes at the top!
+                                let mut applied_quick_fix_cursor = None;
+                                if let Some((_, diag)) = active_diagnostic
+                                    .as_ref()
+                                    .filter(|(ti, _)| *ti == active_tab_index)
+                                {
+                                    let cur_now = tabs[active_tab_index].textarea.cursor();
+                                    if cur_now.0 == diag.row && !diag.fixes.is_empty() {
+                                        if let Some(ref tok) = diag.bad_token {
+                                            let tok_len = tok.chars().count();
+                                            if cur_now.1 >= diag.col
+                                                && cur_now.1 <= diag.col + tok_len
+                                            {
+                                                tabs[active_tab_index].textarea.move_cursor(
+                                                    tui_textarea::CursorMove::Jump(
+                                                        diag.row as u16,
+                                                        (diag.col + tok_len) as u16,
+                                                    ),
+                                                );
+                                                applied_quick_fix_cursor = Some(diag.clone());
+                                            }
+                                        }
+                                    }
+                                }
                                 let cursor = tabs[active_tab_index].textarea.cursor();
                                 let lines: Vec<String> =
                                     tabs[active_tab_index].textarea.lines().to_vec();
@@ -4068,6 +4427,30 @@ pub fn run_ide_loop_with_deferred_workspace(
                                         }
                                     }
                                 }
+                                if let Some(diag) = applied_quick_fix_cursor {
+                                    if !intellisense.is_open {
+                                        intellisense.open_quick_fixes(&diag);
+                                    } else {
+                                        let mut qf = intellisense::IntellisenseState::new();
+                                        if qf.open_quick_fixes(&diag) {
+                                            let existing: Vec<_> = intellisense
+                                                .items
+                                                .drain(..)
+                                                .filter(|it| {
+                                                    !qf.items.iter().any(|q| {
+                                                        q.label.eq_ignore_ascii_case(&it.label)
+                                                    })
+                                                })
+                                                .collect();
+                                            qf.items.extend(existing);
+                                            intellisense.items = qf.items;
+                                            intellisense.replace_len = qf.replace_len;
+                                            intellisense.selected_index = 0;
+                                            intellisense.scroll_offset = 0;
+                                            intellisense.user_navigated = true;
+                                        }
+                                    }
+                                }
                                 if !intellisense.is_open {
                                     status_msg = "No IntelliSense suggestions at cursor.".to_string();
                                 }
@@ -4088,6 +4471,11 @@ pub fn run_ide_loop_with_deferred_workspace(
                                     &mut intellisense,
                                 ) {
                                     status_msg = msg;
+                                } else {
+                                    active_diagnostic = None;
+                                    if live_lint_enabled {
+                                        lint_dirty_since = Some(Instant::now());
+                                    }
                                 }
                             } else {
                                 if intellisense.is_open && key.code == KeyCode::Enter {
@@ -4101,6 +4489,10 @@ pub fn run_ide_loop_with_deferred_workspace(
 
                                 if tabs[active_tab_index].textarea.input(key) {
                                     tabs[active_tab_index].is_dirty = true;
+                                    active_diagnostic = None;
+                                    if live_lint_enabled {
+                                        lint_dirty_since = Some(Instant::now());
+                                    }
                                 }
 
                                 if is_edit_trigger {
@@ -4268,6 +4660,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                 tabs[active_tab_index].target_database.clone(),
             ));
             active_tab_index = tabs.len() - 1;
+            active_diagnostic = None;
             status_msg = "New tab opened".to_string();
         }
 
@@ -4278,6 +4671,10 @@ pub fn run_ide_loop_with_deferred_workspace(
             }
             if active_tab_index >= tabs.len() {
                 active_tab_index = tabs.len() - 1;
+            }
+            active_diagnostic = None;
+            if live_lint_enabled {
+                lint_dirty_since = Some(Instant::now());
             }
             status_msg = "Closed tab".to_string();
         }
@@ -4292,6 +4689,10 @@ pub fn run_ide_loop_with_deferred_workspace(
             let active_file = tabs[active_tab_index].active_file.clone();
             tabs[active_tab_index].load_content(&formatted, active_file);
             tabs[active_tab_index].is_dirty = true;
+            active_diagnostic = None;
+            if live_lint_enabled {
+                lint_dirty_since = Some(Instant::now());
+            }
             status_msg = "Formatted SQL".to_string();
         }
 
@@ -4468,6 +4869,16 @@ pub fn run_ide_loop_with_deferred_workspace(
                                     )
                                 },
                             ) {
+                                let sync_is_err = outcome.status_msg.contains("Error")
+                                    || outcome.status_msg.contains("⚠️");
+                                if !sync_is_err
+                                    && active_diagnostic
+                                        .as_ref()
+                                        .map(|(ti, _)| *ti == tab_idx)
+                                        .unwrap_or(false)
+                                {
+                                    active_diagnostic = None;
+                                }
                                 status_msg = outcome.status_msg;
                                 if outcome.trigger_explorer_refresh {
                                     trigger_explorer_refresh = true;

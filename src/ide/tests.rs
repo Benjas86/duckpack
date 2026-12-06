@@ -3577,3 +3577,200 @@ fn test_sql_intellisense_context_aliases_ctes_functions_and_popup_render() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_live_sql_diagnostics_and_quick_fixes() {
+    use crate::ide::execution::{WorkspaceAttachCmd, WorkspaceAttachEvent, WorkspaceAttachWorker};
+    use crate::ide::intellisense::{
+        is_safe_for_live_prepare, parse_duckdb_diagnostic, statement_span_at_cursor, CompletionKind,
+        IntellisenseState,
+    };
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "dp_ide_lint_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE clients ("ClientID" BIGINT PRIMARY KEY, "ClientName" VARCHAR);
+        INSERT INTO clients VALUES (1, 'Acme Corp');
+        "#,
+    )
+    .unwrap();
+
+    let meta = load_explorer_metadata(&conn, &temp_dir, false);
+    let funcs = load_duckdb_functions(&conn);
+
+    // 1. Safety guardrail: read-only & read-only typos allowed; DDL/DML/remote/lazy rejected
+    let lazy_pending = vec![PendingWorkspaceNode {
+        entry: crate::workspace::WorkspaceAttachment {
+            alias: "archive_lake".to_string(),
+            attach_type: "ducklake".to_string(),
+            lazy: true,
+            ..Default::default()
+        },
+        state: PendingAttachState::Lazy,
+    }];
+    assert!(is_safe_for_live_prepare("SELECT ClientID FROM clients", &lazy_pending, &[]));
+    assert!(is_safe_for_live_prepare("WITH x AS (SELECT 1) SELECT * FROM x", &lazy_pending, &[]));
+    assert!(is_safe_for_live_prepare("SELEC * FROM clients", &lazy_pending, &[]));
+    assert!(!is_safe_for_live_prepare("DROP TABLE clients", &lazy_pending, &[]));
+    assert!(!is_safe_for_live_prepare("DELETE FROM clients WHERE 1=1", &lazy_pending, &[]));
+    assert!(!is_safe_for_live_prepare("INSERT INTO clients VALUES (2, 'X')", &lazy_pending, &[]));
+    assert!(!is_safe_for_live_prepare("SELECT * FROM read_parquet('s3://bucket/a.parquet')", &lazy_pending, &[]));
+    assert!(!is_safe_for_live_prepare("SELECT * FROM mssql_scan('db', 'SELECT 1')", &lazy_pending, &[]));
+    assert!(!is_safe_for_live_prepare("SELECT * FROM archive_lake.orders", &lazy_pending, &[]));
+
+    // 2. Column typo: `client_id` -> `ClientID` via real DuckDB prepare()
+    let col_lines = vec!["SELECT client_id FROM clients".to_string()];
+    let col_err = conn.prepare(&col_lines[0]).unwrap_err().to_string();
+    let col_diag = parse_duckdb_diagnostic(&col_err, 0, &col_lines, &meta, &funcs, "memory");
+    assert_eq!(col_diag.row, 0);
+    assert_eq!(col_diag.bad_token.as_deref(), Some("client_id"));
+    assert_eq!(col_diag.col, 7, "Should point exactly at 'client_id'");
+    assert!(
+        col_diag.fixes.iter().any(|f| f == "ClientID"),
+        "Expected 'ClientID' in fixes, got {:?}",
+        col_diag.fixes
+    );
+
+    // 3. Apply Quick-Fix via open_quick_fixes + accept_intellisense_selection -> valid SQL!
+    let mut tab = EditorTab::new("memory".to_string());
+    tab.load_content(&col_lines[0], None);
+    let tok_len = col_diag.bad_token.as_deref().unwrap().chars().count();
+    tab.textarea.move_cursor(tui_textarea::CursorMove::Jump(
+        col_diag.row as u16,
+        (col_diag.col + tok_len) as u16,
+    ));
+    let mut is = IntellisenseState::new();
+    assert!(is.open_quick_fixes(&col_diag));
+    assert_eq!(is.items[0].kind, CompletionKind::QuickFix);
+    assert_eq!(is.items[0].label, "ClientID");
+    assert!(is.user_navigated, "Quick-fix popup should allow immediate Enter or Tab");
+    let msg = accept_intellisense_selection(&mut tab, &mut is);
+    assert!(msg.is_none());
+    let fixed_sql = tab.textarea.lines().join("\n");
+    assert_eq!(fixed_sql, "SELECT ClientID FROM clients");
+    assert!(
+        conn.prepare(&fixed_sql).is_ok(),
+        "Fixed SQL should prepare cleanly: {fixed_sql}"
+    );
+
+    // 4. Table typo (`clints` -> `clients`) & multi-statement row offset
+    let multi_lines = vec![
+        "SELECT 1;".to_string(),
+        "".to_string(),
+        "SELECT * FROM clints".to_string(),
+    ];
+    let sp2 = statement_span_at_cursor(&multi_lines, 2, 10).unwrap();
+    assert_eq!(sp2.start_row, 2);
+    let tbl_err = conn.prepare(&sp2.sql).unwrap_err().to_string();
+    let tbl_diag = parse_duckdb_diagnostic(&tbl_err, sp2.start_row, &multi_lines, &meta, &funcs, "memory");
+    assert_eq!(tbl_diag.row, 2, "Diagnostic row must include multi-statement offset");
+    assert!(
+        tbl_diag.fixes.iter().any(|f| f == "clients"),
+        "Expected 'clients' in table typo fixes, got {:?}",
+        tbl_diag.fixes
+    );
+
+    // 5. Syntax typo (`SELEC` -> `SELECT`)
+    let syn_lines = vec!["SELEC * FROM clients".to_string()];
+    let syn_err = conn.prepare(&syn_lines[0]).unwrap_err().to_string();
+    let syn_diag = parse_duckdb_diagnostic(&syn_err, 0, &syn_lines, &meta, &funcs, "memory");
+    assert!(
+        syn_diag.fixes.iter().any(|f| f == "SELECT"),
+        "Expected 'SELECT' in syntax typo fixes, got {:?}",
+        syn_diag.fixes
+    );
+
+    // 6. End-to-end background ValidateSql worker command (including DB switching back & forth!)
+    let db2_path = temp_dir.join("second_db.duckdb");
+    conn.execute_batch(&format!(
+        "ATTACH '{}' AS second_db; CREATE TABLE second_db.invoices (invoice_id INT);",
+        db2_path.to_string_lossy().replace('\'', "''")
+    ))
+    .unwrap();
+    let worker = WorkspaceAttachWorker::spawn(&conn, temp_dir.clone(), None, false).unwrap();
+    assert!(worker.send(WorkspaceAttachCmd::ValidateSql {
+        generation: 1,
+        tab_index: 0,
+        target_database: "memory".to_string(),
+        stmt_start_row: 0,
+        sql: "SELECT client_id FROM clients".to_string(),
+    }));
+    let ev1 = worker
+        .ev_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("Expected SqlValidated event for broken SQL");
+    match ev1 {
+        WorkspaceAttachEvent::SqlValidated {
+            generation,
+            error,
+            ..
+        } => {
+            assert_eq!(generation, 1);
+            assert!(error.is_some(), "Expected error for invalid column");
+        }
+        _ => panic!("Unexpected WorkspaceAttachEvent variant"),
+    }
+
+    assert!(worker.send(WorkspaceAttachCmd::ValidateSql {
+        generation: 2,
+        tab_index: 0,
+        target_database: "memory".to_string(),
+        stmt_start_row: 0,
+        sql: "SELECT ClientID FROM clients".to_string(),
+    }));
+    let ev2 = worker
+        .ev_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("Expected SqlValidated event for valid SQL");
+    match ev2 {
+        WorkspaceAttachEvent::SqlValidated {
+            generation,
+            error,
+            ..
+        } => {
+            assert_eq!(generation, 2);
+            assert!(error.is_none(), "Expected None for valid SQL, got {:?}", error);
+        }
+        _ => panic!("Unexpected WorkspaceAttachEvent variant"),
+    }
+
+    // Switching to wrong DB reports table missing; switching back to right DB clears the error!
+    assert!(worker.send(WorkspaceAttachCmd::ValidateSql {
+        generation: 3,
+        tab_index: 0,
+        target_database: "memory".to_string(),
+        stmt_start_row: 0,
+        sql: "SELECT invoice_id FROM invoices".to_string(),
+    }));
+    match worker.ev_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
+        WorkspaceAttachEvent::SqlValidated { generation: 3, error, .. } => {
+            assert!(error.is_some(), "Expected error when querying second_db table from memory");
+        }
+        _ => panic!("Unexpected WorkspaceAttachEvent variant"),
+    }
+    assert!(worker.send(WorkspaceAttachCmd::ValidateSql {
+        generation: 4,
+        tab_index: 0,
+        target_database: "second_db".to_string(),
+        stmt_start_row: 0,
+        sql: "SELECT invoice_id FROM invoices".to_string(),
+    }));
+    match worker.ev_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
+        WorkspaceAttachEvent::SqlValidated { generation: 4, error, .. } => {
+            assert!(error.is_none(), "Switching back to second_db must clear error, got {:?}", error);
+        }
+        _ => panic!("Unexpected WorkspaceAttachEvent variant"),
+    }
+    worker.shutdown();
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

@@ -60,6 +60,7 @@ duckpack explore --env staging
 | | `Shift + Arrows` | Highlight a sub-statement to run only the selected SQL on `Ctrl+E` |
 | | `F2` | **Database Quick-Picker:** switch active tab's target catalog (`▲`/`▼` or `j`/`k`, `Enter`) |
 | | `Ctrl+Space` / `Alt+I` | **SQL IntelliSense Dropdown:** context-aware floating popup (auto-opens on `.` and 2+ chars; `Tab` accepts, `↑`/`↓` + `Enter` picks, `Esc` dismisses; `Alt+I` toggles auto-trigger) |
+| | `F8` / `Alt+.` / `Alt+L` | **Live SQL Diagnostics & Quick-Fix:** debounced background syntax & binder checks (`conn.prepare()`, zero execution); `F8` jumps to error, `Alt+.` opens `🔧` Quick-Fix suggestions (or click the red diagnostics bar / press `Ctrl+Space` on the typo), `Alt+L` toggles live checking |
 | | `Ctrl+F` | **Auto-format** SQL statement |
 | | `Ctrl+S` | **Save** active query or project file to disk (clears dirty `*` badge) |
 | | `Ctrl+Y` / `Ctrl+C` | **Copy** selection to OS system clipboard |
@@ -166,6 +167,13 @@ DuckPack includes a floating VS Code / SSMS-style SQL IntelliSense dropdown anch
   - **Multi-part dot chains:** Browse `catalog.`, `catalog.schema.`, and `catalog.schema.table.` inline; typing `lazy_catalog.` shows a non-blocking hint to connect it in Explorer.
   - **CTE awareness:** Tracks `WITH cte AS (...)` names and projected columns.
   - **Live DuckDB + extension functions & snippets:** Queries `duckdb_functions()` asynchronously in the background (so `strftime()`, `read_parquet()`, `ducklake_snapshots()`, etc. appear with parameter signatures and return types, auto-placing the cursor inside `()`), plus UPPERCASE SQL keywords, data types, and common DuckDB snippets (`QUALIFY row_number()`, `AT (VERSION => ...)`, etc.).
+
+### Live Pre-Execution SQL Diagnostics & Quick-Fixes (`F8` / `Alt+.` / `Alt+L`)
+
+After ~400ms of typing idle, DuckPack runs DuckDB's real Parser + Binder via `conn.prepare()` on a cloned background connection (read-only statements only, **zero data scanned**, automatically skipping S3/HTTP/remote passthroughs and unattached lazy/offline catalogs):
+- **Inline Red Highlight & Diagnostics Bar:** When a syntax or binding error is detected (e.g., `client_id` instead of `ClientID`, a misspelled table name, or `SELEC`), DuckPack underlines the offending token in bold red and shows a 1-line red diagnostics strip at the bottom of the Editor (taking 0 rows when your SQL is valid).
+- **Jump & One-Key Quick-Fix:** Press **`F8`** to jump directly to the error, or press **`Alt+.`** (or click the red diagnostics bar, or press `Ctrl+Space` on the broken token) to open ranked **`🔧` Quick-Fix** suggestions powered by DuckDB's `Candidate bindings` / `Did you mean` + fuzzy Jaro-Winkler matching (`Enter`/`Tab` applies the fix immediately).
+- **Toggle Anytime:** Press **`Alt+L`** to toggle live SQL diagnostics on/off.
 
 ### Non-Blocking Background Queries & Guarded Cancellation (`Esc` → `[y/N]`)
 

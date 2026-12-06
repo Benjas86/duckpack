@@ -1146,6 +1146,14 @@ pub(crate) enum WorkspaceAttachCmd {
         table: String,
         column: String,
     },
+    /// Debounced background `conn.prepare()` syntax/binder validator (zero data execution).
+    ValidateSql {
+        generation: u64,
+        tab_index: usize,
+        target_database: String,
+        stmt_start_row: usize,
+        sql: String,
+    },
 }
 
 /// Live progress event streamed back to the IDE event loop from the workspace attach worker.
@@ -1181,6 +1189,12 @@ pub(crate) enum WorkspaceAttachEvent {
     ColumnValuesSampled {
         cache_key: (String, String, String, String),
         values: Vec<String>,
+    },
+    SqlValidated {
+        generation: u64,
+        tab_index: usize,
+        stmt_start_row: usize,
+        error: Option<String>,
     },
     SnapshotsLoaded {
         alias: String,
@@ -1859,6 +1873,37 @@ impl WorkspaceAttachWorker {
                             );
                             if ev_tx
                                 .send(WorkspaceAttachEvent::ColumnValuesSampled { cache_key, values })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        WorkspaceAttachCmd::ValidateSql {
+                            generation,
+                            tab_index,
+                            target_database,
+                            stmt_start_row,
+                            sql,
+                        } => {
+                            if !target_database.is_empty() {
+                                let _ = bg_conn.execute_batch(&format!(
+                                    "USE {};",
+                                    crate::sql_utils::quote_ident(&target_database)
+                                ));
+                            }
+                            let error = match bg_conn.prepare(&sql) {
+                                Ok(_stmt) => None,
+                                Err(e) => Some(crate::sql_utils::redact_connection_credentials(
+                                    &e.to_string(),
+                                )),
+                            };
+                            if ev_tx
+                                .send(WorkspaceAttachEvent::SqlValidated {
+                                    generation,
+                                    tab_index,
+                                    stmt_start_row,
+                                    error,
+                                })
                                 .is_err()
                             {
                                 break;

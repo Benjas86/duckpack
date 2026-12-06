@@ -367,6 +367,8 @@ pub(crate) fn render_help_modal(f: &mut Frame, help_scroll: u16) -> u16 {
         help_row("Ctrl+S", "Save active query or project file", Color::Green),
         help_row("Ctrl+F", "Auto-format SQL in editor", Color::Green),
         help_row("Ctrl+Space", "SQL IntelliSense popup (Tab accept, Alt+I auto)", Color::Green),
+        help_row("F8 / Alt+.", "Jump to live SQL error / Quick-Fix typo", Color::Green),
+        help_row("Alt+L", "Toggle live pre-execution SQL diagnostics", Color::Green),
         help_row("Ctrl+C / V", "Copy / paste in editor", Color::Green),
         help_row("-- @remote", "Run statement directly on remote Quack", Color::Green),
         Line::from(""),
