@@ -202,9 +202,11 @@ impl IntellisenseState {
         let (statement, rel_cursor) = isolate_statement_around_cursor(lines, cursor_row, cursor_col);
         let before_cursor = &statement[..rel_cursor];
 
-        // 1. Check `IN (...)` distinct-value completion BEFORE string-literal suppression
-        // so typing `WHERE status IN ('pe` still filters & suggests quoted values!
-        if let Some(in_ctx) = detect_in_clause_target(before_cursor) {
+        // 1. Check `IN (...)` or `WHERE col = ` / `!= ` / `<> ` distinct-value completion BEFORE
+        // string-literal suppression so typing `WHERE status = 'pe` or `IN ('pe` still suggests values!
+        let val_ctx = detect_in_clause_target(before_cursor)
+            .or_else(|| detect_equality_value_target(before_cursor));
+        if let Some(in_ctx) = val_ctx {
             let table_refs = extract_table_refs(&statement);
             if let Some(col_meta) = resolve_in_clause_column(&in_ctx, &table_refs, meta, target_db) {
                 let cache_key = (
@@ -566,6 +568,160 @@ pub(crate) fn fuzzy_match_score(candidate: &str, query: &str) -> Option<i32> {
     }
     let start_penalty = first_pos.unwrap_or(0) as i32;
     Some(140 + start_penalty.min(30) + gaps.min(80))
+}
+
+/// Represents a non-empty `;`-delimited SQL statement containing the cursor (CTE-, string-, and comment-safe).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StatementSpan {
+    /// 1-based statement number in the editor tab.
+    pub(crate) index: usize,
+    /// Total number of non-empty SQL statements in the editor tab.
+    pub(crate) total: usize,
+    /// Clean trimmed SQL text of the statement under the cursor.
+    pub(crate) sql: String,
+}
+
+fn has_executable_sql(sql: &str) -> bool {
+    !tokenize_sql_light(sql).is_empty()
+}
+
+/// Splits a multi-statement SQL buffer on top-level `;` (respecting `'strings'`, `"idents"`,
+/// `-- line comments`, and `/* block comments */`, and keeping `WITH ... SELECT ...` CTEs intact)
+/// and returns the statement span containing `(cursor_row, cursor_col)`.
+pub(crate) fn statement_span_at_cursor(
+    lines: &[String],
+    cursor_row: usize,
+    cursor_col: usize,
+) -> Option<StatementSpan> {
+    let mut full = String::new();
+    let mut cursor_byte = 0usize;
+
+    for (r_idx, line) in lines.iter().enumerate() {
+        if r_idx > 0 {
+            full.push('\n');
+        }
+        if r_idx == cursor_row {
+            let byte_in_line = line
+                .char_indices()
+                .nth(cursor_col)
+                .map(|(b, _)| b)
+                .unwrap_or(line.len());
+            cursor_byte = full.len() + byte_in_line;
+        }
+        full.push_str(line);
+    }
+
+    let bytes = full.as_bytes();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+        } else if in_block_comment {
+            if b == b'*' && next == Some(b'/') {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                if next == Some(b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'"' {
+                if next == Some(b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+        } else if b == b'-' && next == Some(b'-') {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        } else if b == b'/' && next == Some(b'*') {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b';' {
+            let slice = &full[seg_start..i];
+            if has_executable_sql(slice) {
+                spans.push((seg_start, i + 1));
+            }
+            // Advance past any trailing same-line whitespace / `-- comment` belonging to the statement just ended
+            let mut next_start = i + 1;
+            while next_start < bytes.len()
+                && (bytes[next_start] == b' ' || bytes[next_start] == b'\t')
+            {
+                next_start += 1;
+            }
+            if next_start + 1 < bytes.len()
+                && bytes[next_start] == b'-'
+                && bytes[next_start + 1] == b'-'
+            {
+                while next_start < bytes.len() && bytes[next_start] != b'\n' {
+                    next_start += 1;
+                }
+                if next_start < bytes.len() && bytes[next_start] == b'\n' {
+                    next_start += 1;
+                }
+            }
+            seg_start = next_start;
+            i = next_start;
+            continue;
+        }
+        i += 1;
+    }
+
+    if seg_start < full.len() {
+        let slice = &full[seg_start..];
+        if has_executable_sql(slice) {
+            spans.push((seg_start, full.len()));
+        }
+    }
+
+    if spans.is_empty() {
+        return None;
+    }
+
+    let total = spans.len();
+    // Pick the statement containing `cursor_byte` (or the nearest preceding statement if cursor sits in trailing whitespace)
+    let mut chosen_idx = 0usize;
+    for (idx, &(start, end)) in spans.iter().enumerate() {
+        if cursor_byte >= start && cursor_byte <= end {
+            chosen_idx = idx;
+            break;
+        }
+        if cursor_byte > end {
+            chosen_idx = idx;
+        }
+    }
+
+    let (s, e) = spans[chosen_idx];
+    let sql = full[s..e].trim().to_string();
+    Some(StatementSpan {
+        index: chosen_idx + 1,
+        total,
+        sql,
+    })
 }
 
 /// Isolates the `;`-delimited SQL statement containing `(cursor_row, cursor_col)` and returns
@@ -1319,6 +1475,175 @@ fn detect_in_clause_target(before_cursor: &str) -> Option<InClauseContext> {
         filter_text,
         replace_len,
         already_used,
+    })
+}
+
+/// Detects whether `before_cursor` ends right after `WHERE/HAVING/QUALIFY/AND/OR <col> = `
+/// (or `!= ` / `<> `), excluding `JOIN ... ON` comparisons and dotted column prefixes (`b.`).
+fn detect_equality_value_target(before_cursor: &str) -> Option<InClauseContext> {
+    // Forward scan to find the last top-level `=`, `!=`, or `<>` outside comments and completed strings
+    let bytes = before_cursor.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut paren_depth: i32 = 0;
+    let mut last_op: Option<(usize, usize)> = None; // (op_start, op_end)
+
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+        } else if in_block_comment {
+            if b == b'*' && next == Some(b'/') {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                if next == Some(b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'"' {
+                if next == Some(b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+        } else if b == b'-' && next == Some(b'-') {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        } else if b == b'/' && next == Some(b'*') {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'(' {
+            paren_depth += 1;
+        } else if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+        } else if paren_depth == 0 {
+            if b == b'!' && next == Some(b'=') {
+                last_op = Some((i, i + 2));
+                i += 2;
+                continue;
+            } else if b == b'<' && next == Some(b'>') {
+                last_op = Some((i, i + 2));
+                i += 2;
+                continue;
+            } else if b == b'=' {
+                let prev = if i > 0 { Some(bytes[i - 1]) } else { None };
+                let is_compound = matches!(prev, Some(b'<') | Some(b'>') | Some(b'!') | Some(b'='))
+                    || matches!(next, Some(b'>') | Some(b'='));
+                if !is_compound {
+                    last_op = Some((i, i + 1));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if in_line_comment || in_block_comment {
+        return None;
+    }
+    let (op_start, op_end) = last_op?;
+    let after_op = &before_cursor[op_end..];
+
+    // Require at least one space after `=` / `!=` / `<>` (activates cleanly after `= `)
+    if !after_op.starts_with(char::is_whitespace) {
+        return None;
+    }
+
+    let trimmed = after_op.trim_start();
+    if trimmed.is_empty() {
+        // Cursor is right after `= ` -> ready to suggest values!
+    } else if trimmed.starts_with('\'') {
+        // Inside an open single-quoted value like `= 'pe` (once closed with trailing `'`, stop)
+        if !in_single {
+            return None;
+        }
+    } else {
+        // Unquoted partial value: disallow whitespace (already moved past value) and dots (let `alias.` work!)
+        if trimmed.contains(char::is_whitespace) || trimmed.contains('.') || trimmed.contains('(') {
+            return None;
+        }
+    }
+
+    // Do NOT hijack `JOIN ... ON a.id = ` (keep join column completion there!)
+    let before_op = &before_cursor[..op_start];
+    let before_tokens = tokenize_sql_light(before_op);
+    if before_tokens.is_empty() {
+        return None;
+    }
+    // Walk backwards from before_op to verify the governing clause is WHERE/HAVING/QUALIFY (not ON!)
+    let mut governing_is_filter = false;
+    let mut d = 0i32;
+    for tok in before_tokens.iter().rev() {
+        if tok == ")" {
+            d += 1;
+            continue;
+        }
+        if tok == "(" {
+            if d > 0 {
+                d -= 1;
+                continue;
+            }
+            break;
+        }
+        if d > 0 {
+            continue;
+        }
+        let u = tok.to_ascii_uppercase();
+        if matches!(u.as_str(), "WHERE" | "HAVING" | "QUALIFY") {
+            governing_is_filter = true;
+            break;
+        }
+        if matches!(u.as_str(), "ON" | "SELECT" | "FROM" | "JOIN" | "SET") {
+            return None;
+        }
+    }
+    if !governing_is_filter {
+        return None;
+    }
+
+    // Extract `[qualifier.]column` immediately before the operator
+    let idx = before_tokens.len() - 1;
+    if !is_ident_token(&before_tokens[idx]) || is_non_alias_keyword(&before_tokens[idx]) {
+        return None;
+    }
+    let column = unquote_ident(&before_tokens[idx]);
+    let qualifier = if idx >= 2
+        && before_tokens[idx - 1] == "."
+        && is_ident_token(&before_tokens[idx - 2])
+    {
+        Some(unquote_ident(&before_tokens[idx - 2]))
+    } else {
+        None
+    };
+
+    let replace_len = trimmed.chars().count();
+    let filter_text = trimmed.trim_matches('\'').replace("''", "'");
+
+    Some(InClauseContext {
+        qualifier,
+        column,
+        filter_text,
+        replace_len,
+        already_used: Vec::new(),
     })
 }
 

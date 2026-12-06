@@ -56,6 +56,7 @@ duckpack explore --env staging
 | | `Alt+]` / `Alt+[` | Widen / narrow Explorer pane by 5% |
 | | `Esc` | Dismiss autocomplete / prompt **`[y/N]` to cancel a running query** / close modal / confirm quit IDE |
 | **Editor** | `Ctrl+E` / `F5` | **Execute query** in background (or execute highlighted selection only) while Explorer/Editor/Tabs remain responsive |
+| | `F9` / `Alt+Enter` | **Run Statement at Cursor:** executes only the `;`-delimited statement under your cursor (CTE-, string-, and comment-safe; also clickable via **`▶ Stmt N/M (F9)`** in the Editor bottom bar when 2+ statements exist) |
 | | `Shift + Arrows` | Highlight a sub-statement to run only the selected SQL on `Ctrl+E` |
 | | `F2` | **Database Quick-Picker:** switch active tab's target catalog (`▲`/`▼` or `j`/`k`, `Enter`) |
 | | `Ctrl+Space` / `Alt+I` | **SQL IntelliSense Dropdown:** context-aware floating popup (auto-opens on `.` and 2+ chars; `Tab` accepts, `↑`/`↓` + `Enter` picks, `Esc` dismisses; `Alt+I` toggles auto-trigger) |
@@ -161,7 +162,7 @@ DuckPack includes a floating VS Code / SSMS-style SQL IntelliSense dropdown anch
   - **Clause-aware ranking:** Prioritizes CTEs, tables, views, catalogs, and table functions after `FROM`/`JOIN`, and referenced table columns + scalar/aggregate functions in `SELECT`/`WHERE`/`ON`/`GROUP BY`/`ORDER BY`/`QUALIFY`.
   - **Table alias resolution:** `SELECT o.<cursor> FROM sales_lake.orders o` resolves `o` directly to columns of `sales_lake.orders` (with SQL data types).
   - **Smart `JOIN ... ON` suggestions:** Typing `JOIN customers c ON ` automatically suggests join predicates ranked by declared foreign keys (`🔗 FK join`), matching key columns (`o.customer_id = c.customer_id`), and singularized table-key heuristics (`o.customer_id = c.id`) using your aliases — 100% in-memory.
-  - **Async `IN (...)` value suggestions:** Typing `WHERE o.status IN (` (or after `,`) asynchronously samples up to 25 distinct values from a safe 1-column `LIMIT 10000` slice (Parquet column-pruned for DuckLake/S3, cached in memory until `r` refresh), auto-quoting strings/dates (`'pending'`) while keeping numbers unquoted and excluding values already in the list.
+  - **Async `IN (...)` & `= ` value suggestions:** Typing `WHERE o.status IN (` (or after `,`) or `WHERE o.status = ` / `!= ` / `<> ` asynchronously samples up to 25 distinct values from a safe 1-column `LIMIT 10000` slice (Parquet column-pruned for DuckLake/S3, cached in memory until `r` refresh), auto-quoting strings/dates (`'pending'`) while keeping numbers unquoted, excluding values already in an `IN` list, and never hijacking `JOIN ... ON` or `alias.` column completion.
   - **Multi-part dot chains:** Browse `catalog.`, `catalog.schema.`, and `catalog.schema.table.` inline; typing `lazy_catalog.` shows a non-blocking hint to connect it in Explorer.
   - **CTE awareness:** Tracks `WITH cte AS (...)` names and projected columns.
   - **Live DuckDB + extension functions & snippets:** Queries `duckdb_functions()` asynchronously in the background (so `strftime()`, `read_parquet()`, `ducklake_snapshots()`, etc. appear with parameter signatures and return types, auto-placing the cursor inside `()`), plus UPPERCASE SQL keywords, data types, and common DuckDB snippets (`QUALIFY row_number()`, `AT (VERSION => ...)`, etc.).

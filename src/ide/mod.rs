@@ -972,6 +972,8 @@ pub fn run_ide_loop_with_deferred_workspace(
     }
 
     let mut current_editor_rect = Rect::default();
+    let mut current_editor_run_stmt_cols: Option<(u16, u16)> = None;
+    let mut current_editor_run_all_cols: (u16, u16) = (0, 0);
     let mut current_explorer_rect = Rect::default();
     let mut current_explorer_expand_rect = Rect::default();
     let mut current_explorer_collapse_rect = Rect::default();
@@ -1709,6 +1711,54 @@ pub fn run_ide_loop_with_deferred_workspace(
                 Style::default()
             };
 
+            let editor_cursor = active_tab.textarea.cursor();
+            let stmt_span_for_bar = intellisense::statement_span_at_cursor(
+                active_tab.textarea.lines(),
+                editor_cursor.0,
+                editor_cursor.1,
+            );
+            let run_right_line = if let Some(ref sp) = stmt_span_for_bar {
+                if sp.total > 1 {
+                    let stmt_btn = format!(" ▶ Stmt {}/{} (F9) ", sp.index, sp.total);
+                    let sep = "|";
+                    let all_btn = " ▶ Run All (F5) ";
+                    let right_edge = right_chunks[1].right().saturating_sub(1);
+                    let all_w = all_btn.chars().count() as u16;
+                    let sep_w = sep.chars().count() as u16;
+                    let stmt_w = stmt_btn.chars().count() as u16;
+                    let all_start = right_edge.saturating_sub(all_w);
+                    let stmt_end = all_start.saturating_sub(sep_w);
+                    let stmt_start = stmt_end.saturating_sub(stmt_w);
+                    current_editor_run_all_cols = (all_start, right_edge);
+                    current_editor_run_stmt_cols = Some((stmt_start, stmt_end));
+                    Line::from(vec![
+                        Span::styled(
+                            stmt_btn,
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(sep, Style::default().fg(Color::DarkGray)),
+                        Span::raw(all_btn),
+                    ])
+                    .alignment(Alignment::Right)
+                } else {
+                    let run_btn = " ▶ Run (F5) ";
+                    let right_edge = right_chunks[1].right().saturating_sub(1);
+                    let run_w = run_btn.chars().count() as u16;
+                    current_editor_run_all_cols = (right_edge.saturating_sub(run_w), right_edge);
+                    current_editor_run_stmt_cols = None;
+                    Line::from(run_btn).alignment(Alignment::Right)
+                }
+            } else {
+                let run_btn = " ▶ Run (F5) ";
+                let right_edge = right_chunks[1].right().saturating_sub(1);
+                let run_w = run_btn.chars().count() as u16;
+                current_editor_run_all_cols = (right_edge.saturating_sub(run_w), right_edge);
+                current_editor_run_stmt_cols = None;
+                Line::from(run_btn).alignment(Alignment::Right)
+            };
+
             active_tab.textarea.set_block(
                 Block::default()
                     .borders(Borders::ALL)
@@ -1719,7 +1769,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                         )
                         .alignment(Alignment::Left),
                     )
-                    .title_bottom(Line::from(" ▶ Run (F5) ").alignment(Alignment::Right))
+                    .title_bottom(run_right_line)
                     .border_style(editor_border_style),
             );
             f.render_widget(&active_tab.textarea, right_chunks[1]);
@@ -2016,6 +2066,7 @@ pub fn run_ide_loop_with_deferred_workspace(
         })?;
 
         let mut execute_query = false;
+        let mut execute_current_statement = false;
         let mut save_query = false;
         let mut export_query = false;
         let mut format_query = false;
@@ -2142,8 +2193,14 @@ pub fn run_ide_loop_with_deferred_workspace(
                             }
                         }
                     } else if mouse.row == current_editor_rect.bottom().saturating_sub(1) {
-                        if mouse.column >= current_editor_rect.right().saturating_sub(15)
-                            && mouse.column <= current_editor_rect.right()
+                        if let Some((stmt_start, stmt_end)) = current_editor_run_stmt_cols {
+                            if mouse.column >= stmt_start && mouse.column < stmt_end {
+                                execute_current_statement = true;
+                            }
+                        }
+                        if !execute_current_statement
+                            && mouse.column >= current_editor_run_all_cols.0
+                            && mouse.column <= current_editor_run_all_cols.1
                         {
                             execute_query = true;
                         }
@@ -2966,7 +3023,12 @@ pub fn run_ide_loop_with_deferred_workspace(
                         || (key.code == KeyCode::Char('e')
                             && key.modifiers.contains(KeyModifiers::CONTROL))
                     {
+                        intellisense.close();
                         execute_query = true;
+                    }
+                    if key.code == KeyCode::F(9) {
+                        intellisense.close();
+                        execute_current_statement = true;
                     }
 
                     // Global Alt shortcuts for explorer resizing
@@ -2992,6 +3054,9 @@ pub fn run_ide_loop_with_deferred_workspace(
                                 explorer_width_percent.saturating_sub(5).max(15);
                             status_msg = format!("Explorer width: {}%", explorer_width_percent);
                             continue;
+                        } else if key.code == KeyCode::Enter {
+                            intellisense.close();
+                            execute_current_statement = true;
                         } else if key.code == KeyCode::Char('i') || key.code == KeyCode::Char('I') {
                             intellisense.auto_enabled = !intellisense.auto_enabled;
                             if !intellisense.auto_enabled {
@@ -3157,7 +3222,8 @@ pub fn run_ide_loop_with_deferred_workspace(
                         continue;
                     }
 
-                    // Pane-specific events
+                    // Pane-specific events (skip editor input when a global execute shortcut fired)
+                    if !execute_query && !execute_current_statement {
                     match focus {
                         FocusPane::Explorer => {
                             if key.code == KeyCode::Up {
@@ -4191,6 +4257,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                             }
                         }
                     }
+                    }
                 }
             }
             _ => {}
@@ -4290,16 +4357,34 @@ pub fn run_ide_loop_with_deferred_workspace(
             }
         }
 
-        if execute_query || trigger_pagination.is_some() {
+        if execute_query || execute_current_statement || trigger_pagination.is_some() {
             if active_bg_query.is_some() {
                 status_msg = "Query already running — press Esc to cancel first.".to_string();
             } else {
-                let busy_label = if trigger_pagination.is_some() {
-                    "Fetching page"
-                } else {
-                    "Running query"
-                };
                 let tab_idx = active_tab_index;
+                let (query_override, busy_label) = if execute_current_statement {
+                    let cur = tabs[tab_idx].textarea.cursor();
+                    match intellisense::statement_span_at_cursor(
+                        tabs[tab_idx].textarea.lines(),
+                        cur.0,
+                        cur.1,
+                    ) {
+                        Some(sp) => {
+                            let lbl = if sp.total > 1 {
+                                format!("Running stmt {}/{}", sp.index, sp.total)
+                            } else {
+                                "Running statement".to_string()
+                            };
+                            (Some(sp.sql), lbl)
+                        }
+                        None => (None, "Running statement".to_string()),
+                    }
+                } else if trigger_pagination.is_some() {
+                    (None, "Fetching page".to_string())
+                } else {
+                    (None, "Running query".to_string())
+                };
+
                 match execution::prepare_background_query_request(
                     conn,
                     tab_idx,
@@ -4311,6 +4396,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                     is_remote_db,
                     quack_disable_ssl,
                     trigger_pagination,
+                    query_override.clone(),
                 ) {
                     Err(msg) => {
                         status_msg = msg;
@@ -4347,7 +4433,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                             });
                             active_bg_query = Some(ActiveBackgroundQuery {
                                 tab_index: tab_idx,
-                                label: busy_label.to_string(),
+                                label: busy_label,
                                 started: Instant::now(),
                                 confirming_cancel: false,
                                 cancelling: false,
@@ -4365,10 +4451,10 @@ pub fn run_ide_loop_with_deferred_workspace(
                                 last_rendered_buf.clone(),
                                 current_results_rect,
                                 current_status_rect,
-                                busy_label,
+                                &busy_label,
                                 Some(interrupt_handle),
                                 || {
-                                    execution::execute_ide_query(
+                                    execution::execute_ide_query_with_override(
                                         conn,
                                         active_tab,
                                         &mut meta,
@@ -4378,6 +4464,7 @@ pub fn run_ide_loop_with_deferred_workspace(
                                         is_remote_db,
                                         quack_disable_ssl,
                                         trigger_pagination,
+                                        query_override,
                                     )
                                 },
                             ) {

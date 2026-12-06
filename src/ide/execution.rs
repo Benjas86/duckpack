@@ -109,8 +109,15 @@ pub(crate) fn prepare_background_query_request(
     is_remote_db: bool,
     quack_disable_ssl: bool,
     trigger_pagination: Option<i32>,
+    query_override: Option<String>,
 ) -> std::result::Result<Option<BackgroundQueryRequest>, String> {
-    let query_to_execute = extract_query_for_execution(active_tab, trigger_pagination);
+    let query_to_execute = if let Some(q) = query_override {
+        active_tab.pagination_offset = 0;
+        active_tab.base_query = Some(q.clone());
+        q
+    } else {
+        extract_query_for_execution(active_tab, trigger_pagination)
+    };
     if query_to_execute.trim().is_empty() {
         return if trigger_pagination.is_none() {
             Err("Error: Query is empty".to_string())
@@ -689,6 +696,7 @@ fn is_catalog_mutation_query(query: &str) -> bool {
 /// Headless SQL query runner for the Terminal IDE (`IdeQueryRunner` seam).
 /// Handles per-tab database switching, pagination, Quack remote routing & fallback,
 /// extension autoload retries, redacted error diagnostics, and `0600` redacted `.history.sql`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_ide_query(
     conn: &Connection,
@@ -701,6 +709,33 @@ pub(crate) fn execute_ide_query(
     quack_disable_ssl: bool,
     trigger_pagination: Option<i32>,
 ) -> Option<IdeQueryOutcome> {
+    execute_ide_query_with_override(
+        conn,
+        active_tab,
+        meta,
+        queries_dir,
+        db_path,
+        is_quack,
+        is_remote_db,
+        quack_disable_ssl,
+        trigger_pagination,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_ide_query_with_override(
+    conn: &Connection,
+    active_tab: &mut EditorTab,
+    meta: &mut ExplorerMetadata,
+    queries_dir: &Path,
+    db_path: &str,
+    is_quack: bool,
+    is_remote_db: bool,
+    quack_disable_ssl: bool,
+    trigger_pagination: Option<i32>,
+    query_override: Option<String>,
+) -> Option<IdeQueryOutcome> {
     if !active_tab.target_database.is_empty() {
         let _ = conn.execute(
             &format!("USE {};", quote_ident(&active_tab.target_database)),
@@ -712,7 +747,13 @@ pub(crate) fn execute_ide_query(
         }
     }
 
-    let query_to_execute = extract_query_for_execution(active_tab, trigger_pagination);
+    let query_to_execute = if let Some(q) = query_override {
+        active_tab.pagination_offset = 0;
+        active_tab.base_query = Some(q.clone());
+        q
+    } else {
+        extract_query_for_execution(active_tab, trigger_pagination)
+    };
     if query_to_execute.trim().is_empty() {
         return if trigger_pagination.is_none() {
             Some(IdeQueryOutcome {

@@ -3513,6 +3513,52 @@ fn test_sql_intellisense_context_aliases_ctes_functions_and_popup_render() {
     let num_labels: Vec<&str> = is.items.iter().map(|it| it.label.as_str()).collect();
     assert_eq!(num_labels, vec!["1", "2"]);
 
+    // 9b. `WHERE x = ` / `!= ` / `<> ` equality value suggestions (reuses same cache, never hijacks JOIN ON or `alias.`)
+    let lines_eq = vec!["SELECT * FROM orders o WHERE o.status = ".to_string()];
+    is.update(&lines_eq, 0, lines_eq[0].len(), &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    assert!(is.is_open);
+    let eq_labels: Vec<&str> = is.items.iter().map(|it| it.label.as_str()).collect();
+    assert_eq!(eq_labels, vec!["'cancelled'", "'pending'", "'shipped'"]);
+
+    let lines_neq_partial = vec!["SELECT * FROM orders o WHERE o.status != 'pe".to_string()];
+    is.update(&lines_neq_partial, 0, lines_neq_partial[0].len(), &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    assert!(is.is_open);
+    assert_eq!(is.items[0].label, "'pending'");
+    assert_eq!(is.replace_len, 3, "Should replace `'pe` cleanly without doubling quotes");
+
+    // Ensure `WHERE o.customer_id = c.` still triggers table alias column completion, NOT value suggestions!
+    let lines_eq_alias = vec!["SELECT * FROM orders o, customers c WHERE o.customer_id = c.".to_string()];
+    is.update(&lines_eq_alias, 0, lines_eq_alias[0].len(), &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
+    assert!(is.is_open);
+    assert!(
+        is.items.iter().any(|it| it.label == "id" && it.kind == CompletionKind::Column),
+        "Dot after '=' must still complete columns on alias 'c.'"
+    );
+
+    // 9c. CTE-safe multi-statement splitter (`statement_span_at_cursor`)
+    let multi_lines = vec![
+        "WITH cte1 AS (SELECT 1 AS id),".to_string(),
+        "     cte2 AS (SELECT id FROM cte1)".to_string(),
+        "SELECT * FROM cte2 WHERE label <> 'a;b'; -- comment; ignored".to_string(),
+        "".to_string(),
+        "SELECT * FROM orders LIMIT 5;".to_string(),
+    ];
+    let sp1 = crate::ide::intellisense::statement_span_at_cursor(&multi_lines, 1, 10).unwrap();
+    assert_eq!(sp1.index, 1);
+    assert_eq!(sp1.total, 2);
+    assert!(sp1.sql.starts_with("WITH cte1") && sp1.sql.contains("'a;b';"));
+
+    let sp2 = crate::ide::intellisense::statement_span_at_cursor(&multi_lines, 4, 5).unwrap();
+    assert_eq!(sp2.index, 2);
+    assert_eq!(sp2.total, 2);
+    assert_eq!(sp2.sql, "SELECT * FROM orders LIMIT 5;");
+
+    // Single statement with trailing semicolon still reports total == 1
+    let single_lines = vec!["SELECT 42;".to_string()];
+    let sp_single = crate::ide::intellisense::statement_span_at_cursor(&single_lines, 0, 5).unwrap();
+    assert_eq!(sp_single.index, 1);
+    assert_eq!(sp_single.total, 1);
+
     // 10. Popup renderer works cleanly both below cursor and flipped above near bottom of Editor
     is.update(&lines_alias, 0, 12, &meta, &funcs, "memory", &lazy_pending, &[], &value_cache, false);
     assert!(is.is_open);
