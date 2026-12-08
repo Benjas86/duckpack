@@ -1,0 +1,839 @@
+---
+const tabs = [
+  { id: 'intellisense', label: 'IntelliSense', key: 'Ctrl+Space' },
+  { id: 'diagnostics', label: 'Live Diagnostics', key: 'Alt+.' },
+  { id: 'profiler', label: 'Column Profiler', key: 'i' },
+  { id: 'timetravel', label: 'DuckLake Time-Travel', key: 't' },
+  { id: 'diff', label: 'Declarative Diff', key: 'F6' },
+];
+---
+
+<section class="dp-tui-shell" data-dp-tui aria-label="Interactive DuckPack Terminal IDE preview">
+  <!-- Window Chrome + Feature Switcher -->
+  <div class="dp-win-bar">
+    <div class="dp-win-dots" aria-hidden="true">
+      <span class="dot r"></span>
+      <span class="dot y"></span>
+      <span class="dot g"></span>
+    </div>
+    <div class="dp-win-cmd">duckpack explore --env prod &nbsp;<span class="dim">v0.3.7 · DuckDB v2.0.0</span></div>
+    <div class="dp-win-tabs" role="tablist" aria-label="IDE feature previews">
+      {tabs.map((t, idx) => (
+        <button
+          type="button"
+          role="tab"
+          class:list={['dp-win-tab', { active: idx === 0 }]}
+          aria-selected={idx === 0 ? 'true' : 'false'}
+          data-tui-tab={t.id}
+        >
+          <span>{t.label}</span>
+          <kbd>{t.key}</kbd>
+        </button>
+      ))}
+    </div>
+  </div>
+
+  <!-- Simulated Ratatui Terminal Frame -->
+  <div class="dp-screen">
+    <!-- Left Explorer Pane (shared across views) -->
+    <aside class="dp-pane dp-explorer">
+      <div class="dp-pane-title">Explorer [F3: DB] [F4: Project]</div>
+      <div class="dp-explorer-toolbar">
+        <span class="btn">[▼ Expand (E)]</span>
+        <span class="sep">│</span>
+        <span class="btn">[▶ Collapse (C)]</span>
+      </div>
+      <div class="dp-tree">
+        <div class="row active-db">▼ 🌊 sales_lake <span class="badge-cyan">[Active]</span> <span class="dim">(ducklake)</span></div>
+        <div class="row indent1">▼ 📦 Tables (4)</div>
+        <div class="row indent2 hi">▼ orders <span class="dim">(84.2k rows)</span></div>
+        <div class="row indent3">├─ 🔑 order_id <span class="t-int">BIGINT</span> <span class="pk">[PK]</span></div>
+        <div class="row indent3">├─ 🔗 customer_id <span class="t-int">BIGINT</span> <span class="fk">[FK]</span></div>
+        <div class="row indent3">├─ status <span class="t-str">VARCHAR</span></div>
+        <div class="row indent3">└─ amount <span class="t-num">DOUBLE</span></div>
+        <div class="row indent2">▶ customers <span class="dim">(12.4k rows)</span></div>
+        <div class="row indent1">▶ 📸 Snapshots (15) <span class="dim">[t]</span></div>
+        <div class="row">▼ 🔌 erp_sql <span class="dim">(mssql)</span></div>
+        <div class="row indent1">▶ 📦 Tables (18)</div>
+        <div class="row dim">💤 archive_lake <span class="dim">(Enter to connect)</span></div>
+        <div class="row">▼ 🛡️ Quack RBAC <span class="dim">(Ctrl+U)</span></div>
+      </div>
+    </aside>
+
+    <!-- Right Split: Tabs + Editor + Results / Modal Overlay -->
+    <div class="dp-right">
+      <div class="dp-tabs-strip">
+        <span class="tab active">analytics.sql (sales_lake) *</span>
+        <span class="tab">erp_reconcile.sql (erp_sql)</span>
+        <span class="tab dim">+ New (Ctrl+T)</span>
+      </div>
+
+      <!-- VIEW 1: SQL INTELLISENSE -->
+      <div class="dp-view active" data-tui-view="intellisense">
+        <div class="dp-pane dp-editor focused">
+          <div class="dp-pane-title focus">Editor [analytics.sql *] ── DB: 🌊 sales_lake (ducklake) [F2: Switch DB]</div>
+          <div class="dp-code">
+            <div><span class="ln">1</span> <span class="kw">SELECT</span> o.order_id, c.company_name, o.amount</div>
+            <div><span class="ln">2</span> <span class="kw">FROM</span> sales_lake.orders o</div>
+            <div><span class="ln">3</span> <span class="kw">JOIN</span> sales_lake.customers c <span class="kw">ON</span> <span class="cursor">▎</span></div>
+            <div><span class="ln">4</span> <span class="kw">WHERE</span> o.status <span class="kw">IN</span> (<span class="str">'shipped'</span>, <span class="str">'pending'</span>);</div>
+          </div>
+
+          <!-- Floating IntelliSense Popup -->
+          <div class="dp-popup">
+            <div class="dp-popup-head">
+              <span>IntelliSense [1/5] (Auto)</span>
+              <span class="dim">Tab: Accept · ↑↓: Pick</span>
+            </div>
+            <div class="dp-popup-row sel">
+              <span class="kind-fk">🔗</span>
+              <span class="lbl">o.customer_id = c.customer_id</span>
+              <span class="meta fk">FK join</span>
+            </div>
+            <div class="dp-popup-row">
+              <span class="kind-col">▪</span>
+              <span class="lbl">o.tenant_id = c.tenant_id</span>
+              <span class="meta">matching key</span>
+            </div>
+            <div class="dp-popup-row">
+              <span class="kind-col">▪</span>
+              <span class="lbl">o.order_id</span>
+              <span class="meta t-int">BIGINT</span>
+            </div>
+            <div class="dp-popup-row">
+              <span class="kind-fn">ƒ</span>
+              <span class="lbl">coalesce()</span>
+              <span class="meta">scalar fn</span>
+            </div>
+            <div class="dp-popup-foot">FK constraint: orders.customer_id → customers.customer_id</div>
+          </div>
+
+          <div class="dp-pane-foot">
+            <span>➕ New (Ctrl+T) │ 💾 Save (Ctrl+S) │ ✨ Format (Ctrl+F)</span>
+            <span class="run-btns"><span class="cyan">▶ Stmt 1/2 (F9)</span> │ ▶ Run All (F5)</span>
+          </div>
+        </div>
+
+        <div class="dp-pane dp-results">
+          <div class="dp-pane-title">Query Results [Page 1] (84,210 rows in 18ms) — [i: Profile | Ctrl+O: Export]</div>
+          <div class="dp-grid">
+            <div class="ghead"><span>order_id</span><span>company_name</span><span>status</span><span>amount</span></div>
+            <div class="grow"><span>10482</span><span>Northwind Traders</span><span class="ok">shipped</span><span>1,420.50</span></div>
+            <div class="grow"><span>10483</span><span>Contoso Analytics</span><span class="warn">pending</span><span>890.00</span></div>
+            <div class="grow"><span>10484</span><span>Fabrikam Cloud</span><span class="ok">shipped</span><span>3,250.75</span></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- VIEW 2: LIVE DIAGNOSTICS -->
+      <div class="dp-view" data-tui-view="diagnostics">
+        <div class="dp-pane dp-editor focused">
+          <div class="dp-pane-title focus">Editor [analytics.sql *] ── DB: 🌊 sales_lake (ducklake) [F2: Switch DB]</div>
+          <div class="dp-code">
+            <div><span class="ln">1</span> <span class="kw">SELECT</span></div>
+            <div><span class="ln">2</span>     o.<span class="err-tok">client_id</span><span class="cursor">▎</span>,</div>
+            <div><span class="ln">3</span>     <span class="fn">SUM</span>(o.amount) <span class="kw">AS</span> total_rev</div>
+            <div><span class="ln">4</span> <span class="kw">FROM</span> sales_lake.orders o</div>
+            <div><span class="ln">5</span> <span class="kw">GROUP BY</span> 1;</div>
+          </div>
+
+          <!-- Floating Quick-Fix Popup -->
+          <div class="dp-popup dp-popup-qf">
+            <div class="dp-popup-head">
+              <span>Quick-Fix [1/2] (Alt+.)</span>
+              <span class="dim">Enter/Tab: Apply</span>
+            </div>
+            <div class="dp-popup-row sel">
+              <span class="kind-qf">🔧</span>
+              <span class="lbl">customer_id</span>
+              <span class="meta">fix 'client_id'</span>
+            </div>
+            <div class="dp-popup-row">
+              <span class="kind-qf">🔧</span>
+              <span class="lbl">order_id</span>
+              <span class="meta">fix 'client_id'</span>
+            </div>
+            <div class="dp-popup-foot">Quick-fix: replace 'client_id' → 'customer_id' (zero execution prepare)</div>
+          </div>
+
+          <div class="dp-diag-bar">
+            <span class="err">⚠ Ln 2:7 —</span>
+            <span>Table "o" does not have a column named "client_id"</span>
+            <span class="fix">│ 🔧 Fix (Alt+.): customer_id │ Jump (F8)</span>
+          </div>
+        </div>
+
+        <div class="dp-pane dp-results">
+          <div class="dp-pane-title">Live Diagnostics Guardrail (Alt+L to toggle)</div>
+          <div class="dp-note-lines">
+            <div><span class="ok">✓</span> Debounced ~400ms idle via background <code>conn.prepare()</code> — <strong>0 rows scanned</strong>.</div>
+            <div><span class="ok">✓</span> Catches column typos, missing tables, and syntax errors (<code>SELEC</code> → <code>SELECT</code>) before execution.</div>
+            <div><span class="ok">✓</span> Automatically skips DDL/DML, S3/HTTP/remote passthroughs, and unattached lazy catalogs.</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- VIEW 3: COLUMN STATS PROFILER -->
+      <div class="dp-view" data-tui-view="profiler">
+        <div class="dp-modal-frame">
+          <div class="dp-modal-title">📊 Column Profiler: sales_lake.orders [100k Sample | 'f' Full] • 84,210 rows, 4 cols</div>
+          <div class="dp-prof-table">
+            <div class="phead">
+              <span>Column</span><span>Type</span><span>Null %</span><span>Distinct</span><span>Median</span><span>Max</span>
+            </div>
+            <div class="prow">
+              <span>  order_id</span><span class="t-int">BIGINT</span><span class="ok">░░░░░░  0.0%</span><span>84,210</span><span>52,105</span><span>94,210</span>
+            </div>
+            <div class="prow sel">
+              <span>▶ ● amount</span><span class="t-num">DOUBLE</span><span class="warn">█░░░░░ 12.4%</span><span>4,182</span><span>485.00</span><span>19,450.00</span>
+            </div>
+            <div class="prow">
+              <span>  status</span><span class="t-str">VARCHAR</span><span class="ok">░░░░░░  0.0%</span><span>3</span><span>—</span><span>shipped</span>
+            </div>
+            <div class="prow">
+              <span>  created_at</span><span class="t-date">DATE</span><span class="ok">░░░░░░  0.0%</span><span>365</span><span>2026-06-14</span><span>2026-12-08</span>
+            </div>
+          </div>
+          <div class="dp-prof-detail">
+            <div class="dp-prof-card">
+              <div class="sub">Column Detail: amount (DOUBLE)</div>
+              <div><span class="dim">Rows:</span> 84,210 &nbsp; <span class="dim">Distinct:</span> <span class="cyan">4,182</span></div>
+              <div><span class="dim">Nulls:</span> <span class="warn">█░░░░░░░░░ 12.40%</span></div>
+              <div><span class="dim">Q25 / Med / Q75:</span> <span class="y">142.0 / 485.0 / 1,280.0</span></div>
+              <div><span class="dim">Avg / StdDev:</span> <span class="ok">712.40 / 984.15</span></div>
+            </div>
+            <div class="dp-prof-chart">
+              <div class="sub cyan">Distribution (16-bin histogram) <span class="dim">[73,768 non-null]</span></div>
+              <div class="spark">▁▁▃▃▆▆██▇▇▅▅▄▄▃▃▂▂▁▁▁▁▁▁····</div>
+              <div class="bounds">▲ 12.50 &nbsp; ──▶ &nbsp; 19,450.00</div>
+              <div class="dim tiny">Enter: load 1-col pruned chart · f: Full Exact · q: Open SUMMARIZE SQL</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- VIEW 4: DUCKLAKE TIME-TRAVEL -->
+      <div class="dp-view" data-tui-view="timetravel">
+        <div class="dp-modal-frame">
+          <div class="dp-modal-title">⏱️ DuckLake Time-Travel & Snapshot Diff: sales_lake.orders (t)</div>
+          <div class="dp-tt-grid">
+            <div class="dp-tt-modes">
+              <div class="sub">Query Mode (◄/►)</div>
+              <div class="pill active">● AT (VERSION =&gt; 14)</div>
+              <div class="pill">○ AT (TIMESTAMP =&gt; TIMESTAMPTZ)</div>
+              <div class="pill">○ ducklake_table_changes(12, 15)</div>
+              <div class="sub" style="margin-top: 0.75rem;">Recent Snapshots</div>
+              <div class="snap sel">▶ v15 · 2026-12-08 14:22 · <span class="cyan">duckpack apply (+2 cols)</span></div>
+              <div class="snap">  v14 · 2026-12-07 09:10 · nightly_etl (+1,420 rows)</div>
+              <div class="snap">  v13 · 2026-12-06 18:05 · backfill_eu (+890 rows)</div>
+            </div>
+            <div class="dp-tt-sql">
+              <div class="sub cyan">Generated SQL Preview</div>
+              <pre><span class="kw">SELECT</span> *
+<span class="kw">FROM</span> sales_lake.orders
+  <span class="kw">AT</span> (<span class="kw">VERSION</span> =&gt; <span class="y">14</span>)
+<span class="kw">LIMIT</span> 500;
+
+<span class="dim">-- Or audit exact row-level deltas:</span>
+<span class="kw">SELECT</span> change_type, *
+<span class="kw">FROM</span> <span class="fn">ducklake_table_changes</span>(
+  <span class="str">'sales_lake'</span>, <span class="str">'main'</span>, <span class="str">'orders'</span>,
+  <span class="y">12</span>, <span class="y">15</span>
+);</pre>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- VIEW 5: DECLARATIVE SCHEMA DIFF -->
+      <div class="dp-view" data-tui-view="diff">
+        <div class="dp-modal-frame">
+          <div class="dp-modal-title">⚡ In-IDE Declarative Diff & Apply (F6) ── Target: sales_lake (ducklake)</div>
+          <div class="dp-diff-list">
+            <div class="drow ok">[x] + CREATE TABLE core.shipments (shipment_id BIGINT PRIMARY KEY, ...)</div>
+            <div class="drow y">[x] ~ ALTER TABLE core.orders ADD COLUMN tracking_code VARCHAR</div>
+            <div class="drow cyan">[L] ~ CREATE OR REPLACE VIEW analytics.order_summary (locked: depends on orders)</div>
+            <div class="drow dim">[ ] ⚠ Allow Lake Rewrite: [OFF] (protects Parquet files from unintended rewrites)</div>
+          </div>
+          <div class="dp-diff-foot">
+            <span><kbd>Space</kbd> Toggle item &nbsp; <kbd>a</kbd> Toggle all &nbsp; <kbd>w</kbd> Toggle Lake Rewrite &nbsp; <kbd>Enter</kbd> Apply transactional plan</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Bottom Status Bar -->
+      <div class="dp-status-bar">
+        <span class="ok">✓ Workspace ready: 2 connected │ 1 lazy (Enter / Shift+A)</span>
+        <span class="dim">Alt+1/2/3: Switch Pane │ ?: Help │ Esc: Cancel/Exit</span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  document.querySelectorAll('[data-dp-tui]').forEach((root) => {
+    const buttons = root.querySelectorAll('[data-tui-tab]');
+    const views = root.querySelectorAll('[data-tui-view]');
+    buttons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.getAttribute('data-tui-tab');
+        buttons.forEach((b) => {
+          b.classList.remove('active');
+          b.setAttribute('aria-selected', 'false');
+        });
+        views.forEach((v) => v.classList.remove('active'));
+        btn.classList.add('active');
+        btn.setAttribute('aria-selected', 'true');
+        const activeView = root.querySelector(`[data-tui-view="${target}"]`);
+        if (activeView) activeView.classList.add('active');
+      });
+    });
+  });
+</script>
+
+<style>
+  .dp-tui-shell {
+    border: 1px solid #2c3c55;
+    border-radius: 10px;
+    background: #0c1017;
+    overflow: hidden;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(34, 211, 238, 0.08);
+    font-family: var(--sl-font-mono);
+    color: #e2e8f0;
+    margin: 0 auto 3.25rem;
+    text-align: left;
+  }
+
+  .dp-win-bar {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+    padding: 0.55rem 0.85rem;
+    background: #141b26;
+    border-bottom: 1px solid #243044;
+  }
+
+  .dp-win-dots {
+    display: flex;
+    gap: 0.38rem;
+  }
+
+  .dp-win-dots .dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+  }
+  .dp-win-dots .r { background: #ef4444; }
+  .dp-win-dots .y { background: #facc15; }
+  .dp-win-dots .g { background: #22c55e; }
+
+  .dp-win-cmd {
+    font-size: 0.75rem;
+    color: #cbd5e1;
+  }
+
+  .dp-win-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+    margin-left: auto;
+  }
+
+  .dp-win-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.38rem;
+    font-family: var(--sl-font-mono);
+    font-size: 0.72rem;
+    font-weight: 600;
+    padding: 0.28rem 0.58rem;
+    border-radius: 5px;
+    border: 1px solid #263449;
+    background: #0f151f;
+    color: #94a3b8;
+    cursor: pointer;
+    transition: all 120ms ease;
+  }
+
+  .dp-win-tab kbd {
+    font-size: 0.65rem;
+    padding: 0.05rem 0.3rem;
+    border-radius: 3px;
+    background: #1b2535;
+    border: 1px solid #334663;
+    color: #94a3b8;
+  }
+
+  .dp-win-tab:hover {
+    color: #e2e8f0;
+    border-color: #22d3ee;
+  }
+
+  .dp-win-tab.active {
+    background: rgba(34, 211, 238, 0.14);
+    border-color: #22d3ee;
+    color: #22d3ee;
+  }
+
+  .dp-win-tab.active kbd {
+    background: #facc15;
+    border-color: #facc15;
+    color: #0c1017;
+  }
+
+  .dp-screen {
+    display: grid;
+    grid-template-columns: 270px 1fr;
+    gap: 0.5rem;
+    padding: 0.7rem;
+    font-size: 0.76rem;
+    line-height: 1.5;
+    min-height: 390px;
+  }
+
+  @media (max-width: 860px) {
+    .dp-screen {
+      grid-template-columns: 1fr;
+    }
+    .dp-explorer {
+      display: none;
+    }
+  }
+
+  .dp-pane {
+    position: relative;
+    border: 1px solid #2a3a52;
+    border-radius: 6px;
+    background: #10141c;
+    padding: 0.8rem 0.7rem 0.55rem;
+  }
+
+  .dp-pane.focused {
+    border-color: #facc15;
+  }
+
+  .dp-pane-title {
+    position: absolute;
+    top: -0.62rem;
+    left: 0.65rem;
+    background: #10141c;
+    padding: 0 0.35rem;
+    font-size: 0.69rem;
+    color: #94a3b8;
+    white-space: nowrap;
+    max-width: calc(100% - 1.3rem);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .dp-pane-title.focus {
+    color: #facc15;
+    font-weight: 600;
+  }
+
+  .dp-explorer-toolbar {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.68rem;
+    padding: 0.2rem 0.35rem;
+    margin-bottom: 0.4rem;
+    border-bottom: 1px solid #243044;
+    color: #22d3ee;
+  }
+
+  .dp-explorer-toolbar .sep { color: #475569; }
+
+  .dp-tree .row {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    padding: 0.08rem 0.25rem;
+    border-radius: 3px;
+  }
+
+  .dp-tree .row.hi {
+    background: #1d283a;
+    font-weight: 600;
+  }
+
+  .dp-tree .indent1 { padding-left: 0.8rem; }
+  .dp-tree .indent2 { padding-left: 1.5rem; }
+  .dp-tree .indent3 { padding-left: 2.2rem; font-size: 0.71rem; }
+
+  .dp-right {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+    min-width: 0;
+  }
+
+  .dp-tabs-strip {
+    display: flex;
+    gap: 0.35rem;
+    border: 1px solid #243044;
+    border-radius: 5px;
+    padding: 0.25rem 0.5rem;
+    background: #10141c;
+    font-size: 0.72rem;
+    overflow-x: auto;
+  }
+
+  .dp-tabs-strip .tab {
+    padding: 0.08rem 0.5rem;
+    border-radius: 3px;
+    color: #94a3b8;
+    white-space: nowrap;
+  }
+
+  .dp-tabs-strip .tab.active {
+    background: #facc15;
+    color: #0c1017;
+    font-weight: 700;
+  }
+
+  .dp-view {
+    display: none;
+    flex-direction: column;
+    gap: 0.55rem;
+    flex: 1;
+  }
+
+  .dp-view.active {
+    display: flex;
+  }
+
+  .dp-editor {
+    position: relative;
+    min-height: 205px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+
+  .dp-code {
+    font-size: 0.78rem;
+    line-height: 1.6;
+  }
+
+  .dp-code .ln {
+    display: inline-block;
+    width: 1.5rem;
+    color: #475569;
+    user-select: none;
+  }
+
+  .cursor {
+    color: #facc15;
+    animation: dp-blink 1.1s steps(1) infinite;
+  }
+
+  @keyframes dp-blink {
+    50% { opacity: 0; }
+  }
+
+  /* Floating IntelliSense / Quick-Fix popup */
+  .dp-popup {
+    position: absolute;
+    left: 11.5rem;
+    top: 4.1rem;
+    width: min(360px, calc(100% - 1.5rem));
+    background: #121822;
+    border: 1px solid #22d3ee;
+    border-radius: 6px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.7);
+    z-index: 5;
+    font-size: 0.72rem;
+    overflow: hidden;
+  }
+
+  .dp-popup-qf {
+    left: 6.2rem;
+    top: 3.1rem;
+    width: min(320px, calc(100% - 1.5rem));
+  }
+
+  @media (max-width: 600px) {
+    .dp-popup, .dp-popup-qf {
+      position: static;
+      width: 100%;
+      margin-top: 0.5rem;
+    }
+  }
+
+  .dp-popup-head {
+    display: flex;
+    justify-content: space-between;
+    padding: 0.25rem 0.55rem;
+    background: #172130;
+    color: #22d3ee;
+    font-weight: 600;
+    border-bottom: 1px solid #243044;
+  }
+
+  .dp-popup-row {
+    display: grid;
+    grid-template-columns: 1.4rem 1fr auto;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.2rem 0.55rem;
+  }
+
+  .dp-popup-row.sel {
+    background: #273549;
+    font-weight: 700;
+  }
+
+  .dp-popup-foot {
+    padding: 0.22rem 0.55rem;
+    background: #0e141e;
+    border-top: 1px solid #243044;
+    color: #67e8f9;
+    font-size: 0.68rem;
+  }
+
+  .dp-pane-foot {
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-top: 0.7rem;
+    padding-top: 0.35rem;
+    border-top: 1px solid #1e2a3c;
+    font-size: 0.68rem;
+    color: #94a3b8;
+  }
+
+  .dp-diag-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    margin-top: 0.65rem;
+    padding: 0.3rem 0.55rem;
+    border-radius: 4px;
+    background: #371212;
+    font-size: 0.71rem;
+  }
+
+  .dp-diag-bar .err { color: #f87171; font-weight: 700; }
+  .dp-diag-bar .fix { color: #facc15; font-weight: 600; margin-left: auto; }
+
+  .err-tok {
+    color: #f87171;
+    font-weight: 700;
+    text-decoration: underline wavy #f87171;
+    text-underline-offset: 3px;
+  }
+
+  .dp-grid {
+    display: flex;
+    flex-direction: column;
+    font-size: 0.72rem;
+  }
+
+  .dp-grid .ghead,
+  .dp-grid .grow {
+    display: grid;
+    grid-template-columns: 80px 1fr 90px 95px;
+    gap: 0.5rem;
+    padding: 0.16rem 0.3rem;
+  }
+
+  .dp-grid .ghead {
+    color: #22d3ee;
+    font-weight: 700;
+    border-bottom: 1px solid #243044;
+  }
+
+  .dp-note-lines {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    font-size: 0.73rem;
+    color: #cbd5e1;
+  }
+
+  .dp-note-lines code {
+    color: #22d3ee;
+    background: #172130;
+    padding: 0.05rem 0.3rem;
+    border-radius: 3px;
+  }
+
+  /* Modal views (Profiler, Time-Travel, Diff) */
+  .dp-modal-frame {
+    flex: 1;
+    border: 1px solid #22d3ee;
+    border-radius: 7px;
+    background: #121822;
+    padding: 0.75rem 0.85rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+  }
+
+  .dp-modal-title {
+    color: #22d3ee;
+    font-weight: 700;
+    font-size: 0.75rem;
+    padding-bottom: 0.4rem;
+    border-bottom: 1px solid #243044;
+  }
+
+  .dp-prof-table .phead,
+  .dp-prof-table .prow {
+    display: grid;
+    grid-template-columns: 1.2fr 0.85fr 1.2fr 0.75fr 0.85fr 0.85fr;
+    gap: 0.4rem;
+    padding: 0.18rem 0.3rem;
+    font-size: 0.71rem;
+  }
+
+  .dp-prof-table .phead {
+    color: #22d3ee;
+    font-weight: 700;
+    border-bottom: 1px solid #243044;
+  }
+
+  .dp-prof-table .prow.sel {
+    background: #273549;
+    border-radius: 3px;
+    font-weight: 700;
+  }
+
+  .dp-prof-detail {
+    display: grid;
+    grid-template-columns: 1fr 1.15fr;
+    gap: 0.75rem;
+    padding-top: 0.55rem;
+    border-top: 1px dashed #2a3a52;
+    font-size: 0.71rem;
+  }
+
+  @media (max-width: 680px) {
+    .dp-prof-detail, .dp-tt-grid {
+      grid-template-columns: 1fr !important;
+    }
+  }
+
+  .dp-prof-detail .sub,
+  .dp-tt-grid .sub {
+    color: #facc15;
+    font-weight: 700;
+    margin-bottom: 0.3rem;
+  }
+
+  .dp-prof-chart .spark {
+    font-size: 1.05rem;
+    letter-spacing: 0.03em;
+    color: #67e8f9;
+    margin: 0.3rem 0;
+  }
+
+  .dp-prof-chart .bounds {
+    color: #94a3b8;
+    margin-bottom: 0.35rem;
+  }
+
+  .dp-prof-chart .tiny { font-size: 0.66rem; }
+
+  .dp-tt-grid {
+    display: grid;
+    grid-template-columns: 1.05fr 1fr;
+    gap: 0.85rem;
+    font-size: 0.72rem;
+  }
+
+  .dp-tt-modes .pill {
+    padding: 0.18rem 0.45rem;
+    border-radius: 4px;
+    color: #94a3b8;
+  }
+
+  .dp-tt-modes .pill.active {
+    background: rgba(34, 211, 238, 0.15);
+    color: #22d3ee;
+    font-weight: 700;
+  }
+
+  .dp-tt-modes .snap {
+    padding: 0.16rem 0.35rem;
+    border-radius: 3px;
+    color: #cbd5e1;
+  }
+
+  .dp-tt-modes .snap.sel {
+    background: #273549;
+    font-weight: 700;
+  }
+
+  .dp-tt-sql pre {
+    margin: 0;
+    padding: 0.65rem 0.75rem;
+    background: #0a0e14;
+    border: 1px solid #243044;
+    border-radius: 5px;
+    font-size: 0.72rem;
+    line-height: 1.5;
+    overflow-x: auto;
+  }
+
+  .dp-diff-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    font-size: 0.74rem;
+  }
+
+  .dp-diff-list .drow {
+    padding: 0.32rem 0.5rem;
+    border-radius: 4px;
+    background: #0e141e;
+    border: 1px solid #1e2a3c;
+  }
+
+  .dp-diff-foot {
+    margin-top: auto;
+    padding-top: 0.5rem;
+    border-top: 1px solid #243044;
+    font-size: 0.69rem;
+    color: #94a3b8;
+  }
+
+  .dp-diff-foot kbd {
+    background: #1b2535;
+    border: 1px solid #334663;
+    border-radius: 3px;
+    padding: 0.05rem 0.3rem;
+    color: #facc15;
+  }
+
+  .dp-status-bar {
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    padding: 0.32rem 0.6rem;
+    border: 1px solid #243044;
+    border-radius: 5px;
+    background: #10141c;
+    font-size: 0.69rem;
+  }
+
+  /* Semantic syntax colors matching DuckPack Ratatui */
+  .kw { color: #22d3ee; font-weight: 700; }
+  .fn { color: #e879f9; }
+  .str { color: #4ade80; }
+  .cyan { color: #22d3ee; }
+  .y { color: #facc15; }
+  .ok { color: #4ade80; }
+  .warn { color: #fbbf24; }
+  .dim { color: #64748b; }
+  .badge-cyan { color: #22d3ee; font-weight: 700; }
+  .t-int { color: #60a5fa; }
+  .t-num { color: #4ade80; }
+  .t-str { color: #fbbf24; }
+  .t-date { color: #e879f9; }
+  .pk { color: #facc15; }
+  .fk { color: #22d3ee; }
+</style>

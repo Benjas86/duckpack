@@ -1,0 +1,501 @@
+/* ============================================================================
+ * DuckPack Bespoke Ratatui TUI Theme for Astro Starlight
+ * Palette lifted directly from DuckPack's Terminal IDE (src/ide/modals/*.rs)
+ * ============================================================================ */
+
+:root,
+::backdrop {
+  --sl-font: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --sl-font-mono: 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* DuckPack TUI semantic colors (Dark default) */
+  --dp-bg-canvas: #0c1017;
+  --dp-bg-pane: #10141c;
+  --dp-bg-elevated: #151c28;
+  --dp-bg-hover: #1b2535;
+  --dp-border: #243044;
+  --dp-border-bright: #334663;
+  --dp-cyan: #22d3ee;
+  --dp-cyan-soft: rgba(34, 211, 238, 0.12);
+  --dp-yellow: #facc15;
+  --dp-yellow-soft: rgba(250, 204, 21, 0.14);
+  --dp-green: #4ade80;
+  --dp-blue: #60a5fa;
+  --dp-red: #f87171;
+  --dp-red-bg: #371212;
+  --dp-magenta: #e879f9;
+  --dp-text: #e2e8f0;
+  --dp-text-muted: #94a3b8;
+  --dp-text-dim: #64748b;
+
+  /* Starlight dark tokens mapped to DuckPack TUI */
+  --sl-color-accent-low: #0c2c38;
+  --sl-color-accent: #22d3ee;
+  --sl-color-accent-high: #a5f3fc;
+
+  --sl-color-white: #f1f5f9;
+  --sl-color-gray-1: #e2e8f0;
+  --sl-color-gray-2: #cbd5e1;
+  --sl-color-gray-3: #94a3b8;
+  --sl-color-gray-4: #475569;
+  --sl-color-gray-5: #243044;
+  --sl-color-gray-6: #141b26;
+  --sl-color-black: #0c1017;
+
+  --sl-color-bg: var(--dp-bg-canvas);
+  --sl-color-bg-nav: rgba(16, 20, 28, 0.92);
+  --sl-color-bg-sidebar: #0e131b;
+  --sl-color-bg-inline-code: #162030;
+  --sl-color-hairline-light: #1e2a3c;
+  --sl-color-hairline: #243044;
+}
+
+:root[data-theme='light'],
+[data-theme='light'] ::backdrop {
+  --dp-bg-canvas: #f8fafc;
+  --dp-bg-pane: #ffffff;
+  --dp-bg-elevated: #f1f5f9;
+  --dp-bg-hover: #e2e8f0;
+  --dp-border: #cbd5e1;
+  --dp-border-bright: #94a3b8;
+  --dp-cyan: #0284c7;
+  --dp-cyan-soft: rgba(2, 132, 199, 0.09);
+  --dp-yellow: #ca8a04;
+  --dp-yellow-soft: rgba(202, 138, 4, 0.12);
+  --dp-green: #16a34a;
+  --dp-blue: #2563eb;
+  --dp-red: #dc2626;
+  --dp-red-bg: #fef2f2;
+  --dp-magenta: #a21caf;
+  --dp-text: #0f172a;
+  --dp-text-muted: #475569;
+  --dp-text-dim: #64748b;
+
+  --sl-color-accent-low: #e0f2fe;
+  --sl-color-accent: #0284c7;
+  --sl-color-accent-high: #075985;
+  --sl-color-bg: #f8fafc;
+  --sl-color-bg-nav: rgba(248, 250, 252, 0.92);
+  --sl-color-bg-sidebar: #f1f5f9;
+  --sl-color-bg-inline-code: #e2e8f0;
+  --sl-color-hairline-light: #e2e8f0;
+  --sl-color-hairline: #cbd5e1;
+}
+
+/* Subtle terminal grid texture on dark canvas */
+[data-theme='dark'] body {
+  background-image:
+    radial-gradient(ellipse 80% 45% at 50% -10%, rgba(34, 211, 238, 0.08), transparent 65%),
+    radial-gradient(ellipse 50% 30% at 85% 5%, rgba(250, 204, 21, 0.045), transparent 60%);
+  background-attachment: fixed;
+}
+
+/* Monospace display typography for headings, navbar title, and sidebar groups */
+.site-title {
+  font-family: var(--sl-font-mono);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  gap: 0.65rem;
+}
+
+.site-title img {
+  height: 2rem;
+  width: auto;
+  border-radius: 5px;
+}
+
+header.header {
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--dp-border);
+}
+
+.sl-markdown-content h1,
+.sl-markdown-content h2,
+.sl-markdown-content h3,
+.sl-markdown-content h4,
+.hero h1 {
+  font-family: var(--sl-font-mono);
+  letter-spacing: -0.025em;
+}
+
+.sl-markdown-content h2 {
+  border-bottom: 1px dashed var(--dp-border);
+  padding-bottom: 0.35rem;
+  margin-top: 2.25rem;
+}
+
+/* Sidebar styled like DuckPack's Explorer tree */
+nav.sidebar .top-level > li > details > summary {
+  font-family: var(--sl-font-mono);
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--dp-cyan);
+}
+
+nav.sidebar a[aria-current='page'] {
+  background: var(--dp-cyan-soft);
+  border-left: 2px solid var(--dp-yellow);
+  color: var(--dp-yellow) !important;
+  font-family: var(--sl-font-mono);
+  font-size: 0.85rem;
+}
+
+nav.sidebar a {
+  border-left: 2px solid transparent;
+  border-radius: 0 4px 4px 0;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+nav.sidebar a:hover {
+  background: var(--dp-bg-hover);
+  border-left-color: var(--dp-cyan);
+}
+
+/* Inline code & keycap pills */
+.sl-markdown-content :not(pre) > code {
+  font-family: var(--sl-font-mono);
+  font-size: 0.84em;
+  border: 1px solid var(--dp-border);
+  border-radius: 4px;
+  padding: 0.1rem 0.38rem;
+  color: var(--dp-cyan);
+}
+
+.sl-markdown-content kbd,
+.dp-kbd {
+  display: inline-block;
+  font-family: var(--sl-font-mono);
+  font-size: 0.76rem;
+  font-weight: 600;
+  line-height: 1.2;
+  padding: 0.16rem 0.42rem;
+  border-radius: 4px;
+  background: var(--dp-bg-elevated);
+  border: 1px solid var(--dp-border-bright);
+  border-bottom-width: 2px;
+  color: var(--dp-yellow);
+  white-space: nowrap;
+}
+
+/* Ratatui-bordered tables */
+.sl-markdown-content table {
+  display: table;
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid var(--dp-border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--dp-bg-pane);
+  font-size: 0.9rem;
+}
+
+.sl-markdown-content thead th {
+  font-family: var(--sl-font-mono);
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--dp-cyan);
+  background: var(--dp-bg-elevated);
+  border-bottom: 1px solid var(--dp-border);
+  padding: 0.65rem 0.85rem;
+}
+
+.sl-markdown-content tbody td {
+  border-bottom: 1px solid var(--sl-color-hairline-light);
+  padding: 0.6rem 0.85rem;
+  vertical-align: top;
+}
+
+.sl-markdown-content tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.sl-markdown-content tbody tr:hover td {
+  background: rgba(34, 211, 238, 0.04);
+}
+
+/* Mermaid diagram container */
+.dp-mermaid-box {
+  background: var(--dp-bg-pane);
+  border: 1px solid var(--dp-border);
+  border-radius: 8px;
+  padding: 1.25rem;
+  margin: 1.5rem 0;
+  overflow-x: auto;
+  text-align: center;
+}
+
+.dp-mermaid-box pre.mermaid {
+  background: transparent !important;
+  border: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  font-family: var(--sl-font-mono);
+  font-size: 0.82rem;
+}
+
+/* Splash landing page layout polish */
+[data-has-hero] .main-pane {
+  max-width: 100%;
+}
+
+/* Hide Starlight's redundant auto-generated title panel above our custom splash hero
+   while preserving <title>, meta description, and our single semantic hero <h1> for SEO. */
+main:has(.dp-splash-wrap) > .content-panel:first-child {
+  display: none;
+}
+
+main:has(.dp-splash-wrap) > .content-panel:nth-child(2) {
+  border-top: none;
+  padding-top: 0.75rem;
+}
+
+.dp-splash-wrap {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 0.5rem 0 3.5rem;
+}
+
+.dp-hero {
+  text-align: center;
+  padding: 1.5rem 0 0.5rem;
+}
+
+.dp-hero-logo-wrap {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 1.6rem;
+}
+
+.dp-hero-logo {
+  width: 196px;
+  height: 196px;
+  max-width: 196px;
+  border-radius: 18px;
+  object-fit: cover;
+  border: 1px solid rgba(34, 211, 238, 0.25);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+}
+
+.dp-pill-duck {
+  flex-shrink: 0;
+}
+
+.dp-hero-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-family: var(--sl-font-mono);
+  font-size: 0.8rem;
+  padding: 0.36rem 0.9rem;
+  border-radius: 999px;
+  border: 1px solid rgba(34, 211, 238, 0.35);
+  background: rgba(16, 28, 40, 0.85);
+  color: #67e8f9;
+  margin-bottom: 1.5rem;
+}
+
+[data-theme='light'] .dp-hero-pill {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+.dp-hero-pill .dp-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--dp-green);
+  box-shadow: 0 0 8px var(--dp-green);
+}
+
+.dp-hero-title {
+  font-family: var(--sl-font-mono);
+  font-size: clamp(2rem, 4.2vw, 3.25rem);
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.03em;
+  margin: 0 auto 1.35rem;
+  max-width: 860px;
+  color: var(--sl-color-white);
+}
+
+[data-theme='light'] .dp-hero-title {
+  color: #0f172a;
+}
+
+.dp-hero-title .dp-accent-cyan {
+  color: var(--dp-cyan);
+}
+
+.dp-hero-title .dp-accent-yellow {
+  color: var(--dp-yellow);
+}
+
+.dp-hero-sub {
+  font-size: 1.08rem;
+  line-height: 1.68;
+  color: var(--dp-text-muted);
+  max-width: 700px;
+  margin: 0 auto 2.25rem;
+}
+
+.dp-hero-cta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.95rem;
+  margin-bottom: 2.5rem;
+}
+
+.dp-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-family: var(--sl-font-mono);
+  font-size: 0.9rem;
+  font-weight: 600;
+  padding: 0.72rem 1.3rem;
+  border-radius: 6px;
+  text-decoration: none !important;
+  transition: transform 120ms ease, box-shadow 120ms ease, border-color 120ms ease, background 120ms ease;
+}
+
+.dp-btn:hover {
+  transform: translateY(-1px);
+}
+
+.dp-btn-primary {
+  background: var(--dp-yellow);
+  color: #0c1017 !important;
+  border: 1px solid var(--dp-yellow);
+  box-shadow: 0 6px 24px rgba(250, 204, 21, 0.22);
+}
+
+.dp-btn-primary:hover {
+  background: #fde047;
+}
+
+.dp-btn-secondary {
+  background: var(--dp-bg-pane);
+  color: var(--dp-cyan) !important;
+  border: 1px solid rgba(34, 211, 238, 0.45);
+}
+
+.dp-btn-secondary:hover {
+  background: var(--dp-cyan-soft);
+  border-color: var(--dp-cyan);
+}
+
+.dp-btn-ghost {
+  background: transparent;
+  color: var(--dp-text) !important;
+  border: 1px solid var(--dp-border-bright);
+}
+
+.dp-btn-ghost:hover {
+  border-color: var(--dp-cyan);
+  background: var(--dp-bg-pane);
+}
+
+.dp-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 4.25rem 0 1.5rem;
+  padding-bottom: 0.6rem;
+  border-bottom: 1px dashed var(--dp-border);
+}
+
+.dp-section-head h2 {
+  font-family: var(--sl-font-mono);
+  font-size: 1.35rem;
+  margin: 0 !important;
+  border: none !important;
+  padding: 0 !important;
+  color: var(--sl-color-white);
+}
+
+[data-theme='light'] .dp-section-head h2 {
+  color: #0f172a;
+}
+
+.dp-section-tag {
+  font-family: var(--sl-font-mono);
+  font-size: 0.78rem;
+  color: var(--dp-cyan);
+}
+
+/* Two-column quickstart workflow cards */
+.dp-dual-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 1.15rem;
+  margin-top: 1rem;
+}
+
+.dp-tui-panel {
+  position: relative;
+  background: var(--dp-bg-pane);
+  border: 1px solid var(--dp-border);
+  border-radius: 8px;
+  padding: 1.15rem 1.2rem 1.1rem;
+}
+
+.dp-tui-panel-title {
+  position: absolute;
+  top: -0.68rem;
+  left: 0.9rem;
+  background: var(--dp-bg-canvas);
+  padding: 0 0.45rem;
+  font-family: var(--sl-font-mono);
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--dp-cyan);
+}
+
+.dp-tui-panel pre {
+  margin: 0.35rem 0 0 !important;
+  background: #0a0e14 !important;
+  border: 1px solid #1e2a3c !important;
+  border-radius: 6px;
+  padding: 0.9rem 1rem !important;
+  font-family: var(--sl-font-mono);
+  font-size: 0.82rem;
+  line-height: 1.58;
+  color: #e2e8f0;
+  overflow-x: auto;
+}
+
+/* Compact footer banner */
+.dp-bottom-cta {
+  margin-top: 3rem;
+  padding: 1.65rem 1.75rem;
+  border: 1px solid rgba(34, 211, 238, 0.35);
+  border-radius: 8px;
+  background: linear-gradient(135deg, rgba(16, 20, 28, 0.95), rgba(14, 34, 46, 0.6));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+[data-theme='light'] .dp-bottom-cta {
+  background: linear-gradient(135deg, #f8fafc, #e0f2fe);
+}
+
+.dp-bottom-cta h3 {
+  font-family: var(--sl-font-mono);
+  margin: 0 0 0.3rem !important;
+  font-size: 1.12rem;
+}
+
+.dp-bottom-cta p {
+  margin: 0 !important;
+  color: var(--dp-text-muted);
+  font-size: 0.93rem;
+}

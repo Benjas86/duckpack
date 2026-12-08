@@ -7,6 +7,7 @@
 </p>
 
 <p align="center">
+  <a href="https://benjas86.github.io/duckpack/"><img src="https://img.shields.io/badge/docs-GitHub%20Pages-22d3ee?logo=astro&logoColor=white" alt="Documentation"></a>
   <a href="https://github.com/Benjas86/duckpack/releases"><img src="https://img.shields.io/github/v/release/Benjas86/duckpack?color=brightgreen&label=release" alt="GitHub Release"></a>
   <a href="https://pypi.org/project/duckpack/"><img src="https://img.shields.io/pypi/v/duckpack?color=blue&label=pypi" alt="PyPI Version"></a>
   <a href="https://pypi.org/project/duckpack/"><img src="https://img.shields.io/pypi/pyversions/duckpack" alt="Python Versions"></a>
@@ -102,7 +103,7 @@ duckpack.explore(con)  # Opens live Terminal IDE (auto-spawns terminal window in
 
 ## Documentation
 
-Full guides, configuration references, keyboard shortcuts, and copy-pasteable recipes live in **[`docs/`](https://github.com/Benjas86/duckpack/blob/main/docs/index.md)**:
+Browse the searchable **[DuckPack Documentation Site](https://benjas86.github.io/duckpack/)** (GitHub Pages) or read the Markdown sources directly in **[`docs/`](https://github.com/Benjas86/duckpack/blob/main/docs/index.md)**:
 
 | Guide | Topics Covered |
 | :--- | :--- |

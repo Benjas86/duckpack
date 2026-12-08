@@ -1,0 +1,55 @@
+---
+import InstallTabs from './InstallTabs.astro';
+---
+
+<section class="dp-hero">
+  <div class="dp-hero-logo-wrap">
+    <img
+      class="dp-hero-logo"
+      src="/duckpack/duckpack_logo.png"
+      alt="DuckPack Logo"
+      width="196"
+      height="196"
+    />
+  </div>
+
+  <div class="dp-hero-pill">
+    <svg
+      class="dp-pill-duck"
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="11" fill="#FFF000" />
+      <circle cx="9.5" cy="12" r="4.2" fill="#10141C" />
+      <rect x="14.5" y="10.2" width="5.2" height="3.6" rx="1.8" fill="#10141C" />
+    </svg>
+    <span>v0.3.7 · Built for DuckDB v2.0.0 · Native Rust &amp; Python</span>
+  </div>
+
+  <h1 class="dp-hero-title">
+    <span class="dp-accent-yellow">Declarative Schemas</span> &amp; <span class="dp-accent-cyan">Terminal IDE</span> for DuckDB &amp; DuckLake
+  </h1>
+
+  <p class="dp-hero-sub">
+    Declare your desired database state as plain SQL in Git — DuckPack compiles against a Shadow DB,
+    diffs safely, and ships a zero-dependency Ratatui IDE with SQL IntelliSense, live pre-execution
+    diagnostics, column profiling, and multi-catalog workspaces.
+  </p>
+
+  <div class="dp-hero-cta">
+    <a class="dp-btn dp-btn-primary" href="/duckpack/guides/getting-started/">
+      Get Started →
+    </a>
+    <a class="dp-btn dp-btn-secondary" href="/duckpack/guides/terminal-ide/">
+      Terminal IDE Guide
+    </a>
+    <a class="dp-btn dp-btn-ghost" href="https://github.com/Benjas86/duckpack">
+      GitHub Repo ↗
+    </a>
+  </div>
+
+  <InstallTabs />
+</section>

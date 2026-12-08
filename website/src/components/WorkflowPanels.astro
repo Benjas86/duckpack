@@ -1,0 +1,41 @@
+---
+---
+
+<div class="dp-dual-grid">
+  <div class="dp-tui-panel">
+    <div class="dp-tui-panel-title">CLI Workflow (duckpack)</div>
+    <pre><code><span class="c"># Scaffold a declarative DuckDB / DuckLake project</span>
+duckpack init --project-dir my_warehouse &amp;&amp; cd my_warehouse
+
+<span class="c"># Validate syntax &amp; dependencies offline in Shadow DB</span>
+duckpack build
+
+<span class="c"># Preview structural drift &amp; apply interactively</span>
+duckpack diff --db warehouse.duckdb
+duckpack apply --db warehouse.duckdb
+
+<span class="c"># Launch the built-in Ratatui Terminal IDE</span>
+duckpack explore --db warehouse.duckdb</code></pre>
+  </div>
+
+  <div class="dp-tui-panel">
+    <div class="dp-tui-panel-title">Python, Pytest &amp; Jupyter Workflow</div>
+    <pre><code><span class="kw">import</span> duckdb
+<span class="kw">import</span> duckpack
+
+con = duckdb.connect()
+
+<span class="c"># Apply declarative schema in pytest fixtures or ETL jobs</span>
+duckpack.apply(con, project_dir=<span class="str">"./my_warehouse"</span>, auto_approve=<span class="y">True</span>)
+
+<span class="c"># Inspect live in-memory tables (auto-spawns terminal in Jupyter)</span>
+duckpack.explore(con)</code></pre>
+  </div>
+</div>
+
+<style>
+  .c { color: #64748b; }
+  .kw { color: #22d3ee; font-weight: 700; }
+  .str { color: #4ade80; }
+  .y { color: #facc15; }
+</style>

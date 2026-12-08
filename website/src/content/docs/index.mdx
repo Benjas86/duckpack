@@ -1,0 +1,42 @@
+---
+title: DuckPack — Declarative Schema Management & Terminal IDE for DuckDB v2.0
+description: Declarative schema management, interactive Ratatui Terminal IDE, SQL IntelliSense, Column Stats Profiler, DuckLake Time-Travel, and Python bindings for DuckDB v2.0.
+template: splash
+editUrl: false
+head:
+  - tag: title
+    content: DuckPack — Declarative Schema Management & Terminal IDE for DuckDB v2.0
+---
+
+import HomeHero from '../../components/HomeHero.astro';
+import TuiHeroShowcase from '../../components/TuiHeroShowcase.astro';
+import FeatureGrid from '../../components/FeatureGrid.astro';
+import WorkflowPanels from '../../components/WorkflowPanels.astro';
+
+<div class="dp-splash-wrap not-content">
+  <HomeHero />
+  <TuiHeroShowcase />
+
+  <div class="dp-section-head">
+    <h2>Built for the Terminal, Python &amp; CI/CD</h2>
+    <span class="dp-section-tag">Click any panel to explore the docs</span>
+  </div>
+  <FeatureGrid />
+
+  <div class="dp-section-head">
+    <h2>60-Second Workflows</h2>
+    <span class="dp-section-tag">CLI Binary · PyO3 Python API</span>
+  </div>
+  <WorkflowPanels />
+
+  <div class="dp-bottom-cta">
+    <div>
+      <h3>Ready to explore your warehouse at terminal speed?</h3>
+      <p>Start with the 5-minute walkthrough or browse the full Terminal IDE keyboard cheat sheet.</p>
+    </div>
+    <div class="dp-hero-cta" style="margin: 0;">
+      <a class="dp-btn dp-btn-primary" href="/duckpack/guides/getting-started/">5-Min Quick Start →</a>
+      <a class="dp-btn dp-btn-secondary" href="/duckpack/guides/cli-reference/">CLI Reference</a>
+    </div>
+  </div>
+</div>
