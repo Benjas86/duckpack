@@ -1,0 +1,19 @@
+{
+  "name": "duckpack-docs",
+  "type": "module",
+  "version": "0.3.7",
+  "private": true,
+  "scripts": {
+    "sync": "node scripts/sync-docs.mjs",
+    "predev": "node scripts/sync-docs.mjs",
+    "dev": "astro dev",
+    "prebuild": "node scripts/sync-docs.mjs",
+    "build": "astro build",
+    "preview": "astro preview"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "^0.32.5",
+    "astro": "^5.5.5",
+    "sharp": "^0.33.5"
+  }
+}

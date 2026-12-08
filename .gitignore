@@ -25,3 +25,11 @@ debug_query.txt
 dist/
 GLOSSARY.md
 scripts/clean_target.sh
+
+# Astro Starlight docs site build artifacts & synced content
+website/node_modules/
+website/dist/
+website/.astro/
+website/public/
+website/src/assets/
+website/src/content/docs/guides/

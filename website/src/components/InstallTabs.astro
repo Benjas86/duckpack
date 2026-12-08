@@ -1,0 +1,176 @@
+---
+const methods = [
+  { id: 'uv', label: 'uv', cmd: 'uv add duckpack' },
+  { id: 'pip', label: 'pip', cmd: 'pip install duckpack' },
+  { id: 'cargo', label: 'cargo', cmd: 'cargo install duckpack' },
+  {
+    id: 'binary',
+    label: 'linux binary',
+    cmd: 'curl -fsSL https://github.com/Benjas86/duckpack/releases/latest/download/duckpack-linux-amd64 -o duckpack && chmod +x duckpack',
+  },
+];
+---
+
+<div class="dp-install-box" data-dp-install>
+  <div class="dp-install-tabs" role="tablist" aria-label="Install methods">
+    {methods.map((m, idx) => (
+      <button
+        type="button"
+        role="tab"
+        class:list={['dp-install-tab', { active: idx === 0 }]}
+        aria-selected={idx === 0 ? 'true' : 'false'}
+        data-cmd={m.cmd}
+      >
+        {m.label}
+      </button>
+    ))}
+    <span class="dp-install-meta">Rust + Python · DuckDB v2.0 bundled</span>
+  </div>
+  <div class="dp-install-bar">
+    <span class="dp-prompt" aria-hidden="true">$</span>
+    <code class="dp-install-cmd" data-dp-cmd>{methods[0].cmd}</code>
+    <button type="button" class="dp-copy-btn" data-dp-copy aria-label="Copy install command">
+      Copy
+    </button>
+  </div>
+</div>
+
+<script>
+  document.querySelectorAll('[data-dp-install]').forEach((root) => {
+    const tabs = root.querySelectorAll('.dp-install-tab');
+    const cmdEl = root.querySelector('[data-dp-cmd]');
+    const copyBtn = root.querySelector('[data-dp-copy]');
+    if (!cmdEl || !copyBtn) return;
+
+    tabs.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        tabs.forEach((b) => {
+          b.classList.remove('active');
+          b.setAttribute('aria-selected', 'false');
+        });
+        btn.classList.add('active');
+        btn.setAttribute('aria-selected', 'true');
+        cmdEl.textContent = btn.getAttribute('data-cmd') || '';
+        copyBtn.textContent = 'Copy';
+      });
+    });
+
+    copyBtn.addEventListener('click', async () => {
+      const text = cmdEl.textContent || '';
+      try {
+        await navigator.clipboard.writeText(text);
+        copyBtn.textContent = '✓ Copied';
+        copyBtn.classList.add('copied');
+        setTimeout(() => {
+          copyBtn.textContent = 'Copy';
+          copyBtn.classList.remove('copied');
+        }, 1600);
+      } catch {
+        copyBtn.textContent = 'Select';
+      }
+    });
+  });
+</script>
+
+<style>
+  .dp-install-box {
+    max-width: 720px;
+    margin: 0 auto 3.25rem;
+    border: 1px solid var(--dp-border-bright);
+    border-radius: 8px;
+    background: #10141c;
+    overflow: hidden;
+    text-align: left;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  }
+
+  .dp-install-tabs {
+    display: flex;
+    align-items: center;
+    gap: 0.2rem;
+    padding: 0.4rem 0.65rem;
+    background: #151c28;
+    border-bottom: 1px solid #243044;
+    flex-wrap: wrap;
+  }
+
+  .dp-install-tab {
+    font-family: var(--sl-font-mono);
+    font-size: 0.76rem;
+    font-weight: 600;
+    padding: 0.28rem 0.65rem;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    background: transparent;
+    color: #94a3b8;
+    cursor: pointer;
+    transition: all 120ms ease;
+  }
+
+  .dp-install-tab:hover {
+    color: #e2e8f0;
+    background: #1d2738;
+  }
+
+  .dp-install-tab.active {
+    color: #0c1017;
+    background: #facc15;
+    border-color: #facc15;
+  }
+
+  .dp-install-meta {
+    margin-left: auto;
+    font-family: var(--sl-font-mono);
+    font-size: 0.72rem;
+    color: #64748b;
+  }
+
+  .dp-install-bar {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    padding: 0.8rem 0.95rem;
+    font-family: var(--sl-font-mono);
+    font-size: 0.86rem;
+  }
+
+  .dp-prompt {
+    color: #4ade80;
+    font-weight: 700;
+    user-select: none;
+  }
+
+  .dp-install-cmd {
+    flex: 1;
+    color: #e2e8f0;
+    background: transparent !important;
+    border: none !important;
+    padding: 0 !important;
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+
+  .dp-copy-btn {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    padding: 0.3rem 0.7rem;
+    border-radius: 4px;
+    border: 1px solid #334663;
+    background: #172130;
+    color: #22d3ee;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 120ms ease;
+  }
+
+  .dp-copy-btn:hover {
+    border-color: #22d3ee;
+    background: rgba(34, 211, 238, 0.14);
+  }
+
+  .dp-copy-btn.copied {
+    border-color: #4ade80;
+    color: #4ade80;
+  }
+</style>

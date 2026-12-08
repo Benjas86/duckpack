@@ -1,0 +1,173 @@
+---
+import Default from '@astrojs/starlight/components/Footer.astro';
+---
+
+<Default {...Astro.props}><slot /></Default>
+
+<footer class="dp-site-footer" aria-label="DuckPack disclaimer and links">
+  <div class="dp-footer-inner">
+    <div class="dp-footer-brand">
+      <span class="dp-footer-love">Made with love for</span>
+
+      <a
+        class="dp-footer-chip dp-chip-duckdb"
+        href="https://duckdb.org/"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        <svg
+          class="dp-duck-badge"
+          width="18"
+          height="18"
+          viewBox="0 0 24 24"
+          fill="none"
+          aria-hidden="true"
+        >
+          <circle cx="12" cy="12" r="11" fill="#FFF000" />
+          <circle cx="9.5" cy="12" r="4.2" fill="#10141C" />
+          <rect x="14.5" y="10.2" width="5.2" height="3.6" rx="1.8" fill="#10141C" />
+        </svg>
+        <strong class="dp-word-duckdb">DuckDB</strong>
+      </a>
+
+      <span class="dp-footer-amp">&amp;</span>
+
+      <a
+        class="dp-footer-chip dp-chip-ducklake"
+        href="https://ducklake.select/"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        <svg
+          class="dp-lake-badge"
+          width="18"
+          height="18"
+          viewBox="0 0 24 24"
+          fill="none"
+          aria-hidden="true"
+        >
+          <circle cx="12" cy="12" r="11" fill="#2EAFFF" />
+          <circle cx="9.5" cy="10.2" r="3.4" fill="#10141C" />
+          <rect x="13.8" y="8.8" width="4.6" height="2.8" rx="1.4" fill="#10141C" />
+          <path
+            d="M5.2 15.6C6.9 14.4 8.6 14.4 10.3 15.6C12 16.8 13.7 16.8 15.4 15.6C16.6 14.7 17.8 14.5 18.8 15"
+            stroke="#10141C"
+            stroke-width="2"
+            stroke-linecap="round"
+          />
+        </svg>
+        <strong class="dp-word-ducklake">DuckLake</strong>
+      </a>
+
+      <span class="dp-footer-sep" aria-hidden="true">·</span>
+
+      <span class="dp-footer-links">
+        <a href="https://github.com/Benjas86/duckpack" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <span aria-hidden="true">/</span>
+        <a href="https://pypi.org/project/duckpack/" target="_blank" rel="noopener noreferrer">PyPI</a>
+        <span aria-hidden="true">/</span>
+        <a href="https://crates.io/crates/duckpack" target="_blank" rel="noopener noreferrer">Crates.io</a>
+      </span>
+    </div>
+    <p class="dp-footer-disclaimer">
+      DuckPack is an independent open-source project (MIT). We love DuckDB &amp; DuckLake, but we are not
+      affiliated with, endorsed by, or linked to DuckDB Labs or the DuckDB Foundation
+      (though they are always very welcome to say hello!).
+    </p>
+  </div>
+</footer>
+
+<style>
+  .dp-site-footer {
+    margin-top: 2.5rem;
+    padding-top: 1.25rem;
+    border-top: 1px dashed var(--dp-border);
+    font-family: var(--sl-font-mono);
+    font-size: 0.78rem;
+    color: var(--dp-text-muted);
+  }
+
+  .dp-footer-inner {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+  }
+
+  .dp-footer-brand {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+  }
+
+  .dp-footer-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    text-decoration: none;
+    transition: opacity 120ms ease;
+  }
+
+  .dp-footer-chip:hover {
+    opacity: 0.85;
+  }
+
+  .dp-footer-chip:hover strong {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
+  .dp-duck-badge {
+    flex-shrink: 0;
+    filter: drop-shadow(0 0 6px rgba(255, 240, 0, 0.28));
+  }
+
+  .dp-lake-badge {
+    flex-shrink: 0;
+    filter: drop-shadow(0 0 6px rgba(46, 175, 255, 0.32));
+  }
+
+  .dp-word-duckdb {
+    color: var(--dp-yellow);
+    font-weight: 700;
+  }
+
+  .dp-word-ducklake {
+    color: #2eafff;
+    font-weight: 700;
+  }
+
+  :global([data-theme='light']) .dp-word-ducklake {
+    color: #0284c7;
+  }
+
+  .dp-footer-amp,
+  .dp-footer-sep {
+    color: var(--dp-text-dim);
+  }
+
+  .dp-footer-links {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    color: var(--dp-text-dim);
+  }
+
+  .dp-footer-links a {
+    color: var(--dp-cyan);
+    text-decoration: none;
+  }
+
+  .dp-footer-links a:hover {
+    text-decoration: underline;
+  }
+
+  .dp-footer-disclaimer {
+    margin: 0 !important;
+    font-family: var(--sl-font);
+    font-size: 0.8rem;
+    line-height: 1.5;
+    color: var(--dp-text-dim);
+    max-width: 78ch;
+  }
+</style>

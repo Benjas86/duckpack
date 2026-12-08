@@ -1,0 +1,142 @@
+---
+const features = [
+  {
+    tag: 'Declarative · Schema Diff',
+    title: 'Declarative Schema Management',
+    keycap: 'duckpack apply',
+    body: 'Keep schemas, sequences, tables, views, macros, and DuckDB v2.0 triggers as plain SQL in Git. Shadow DB compilation, Jaro-Winkler rename detection, and transactional copy-and-swap.',
+    href: '/duckpack/guides/declarative-projects/',
+    accent: 'cyan',
+  },
+  {
+    tag: 'TUI · Workbench',
+    title: 'SQL IntelliSense & Live Quick-Fixes',
+    keycap: 'Ctrl+Space · Alt+.',
+    body: 'Context-aware cursor dropdown with Smart JOIN ON FK predicates, async IN (...) / = value sampling, debounced conn.prepare() typo detection, and 4-space Tab block indentation.',
+    href: '/duckpack/guides/terminal-ide/',
+    accent: 'yellow',
+  },
+  {
+    tag: 'EDA · Profiling',
+    title: 'On-Demand Column Stats Profiler',
+    keycap: 'i · f · Enter',
+    body: 'Press i on any table, view, column, or Results grid for async SUMMARIZE stats, Null-% bars, quartiles, 16-bin ASCII sparklines, and Top-N charts — 100k sampled by default.',
+    href: '/duckpack/guides/terminal-ide/#on-demand-table--column-stats-profiler-i',
+    accent: 'green',
+  },
+  {
+    tag: 'Lakehouse · Snapshots',
+    title: 'First-Class DuckLake & Time-Travel',
+    keycap: 't · --allow-lake-rewrite',
+    body: 'Supports DuckDB, PostgreSQL, SQLite, Quack, and frozen remote catalogs with Parquet rewrite guards, commit tagging, lazy snapshot browsing, and interactive Time-Travel.',
+    href: '/duckpack/guides/ducklake/',
+    accent: 'cyan',
+  },
+  {
+    tag: 'Federation · Security',
+    title: 'Multi-Catalog Workspaces & Quack RBAC',
+    keycap: 'duckpack.toml · Ctrl+U',
+    body: 'Instant 6-slot parallel async startup across DuckLake, Quack, MSSQL, PostgreSQL, MySQL, SQLite, and S3/R2 — plus declarative [quack_auth] RBAC and live session monitoring.',
+    href: '/duckpack/guides/workspace-and-configuration/',
+    accent: 'yellow',
+  },
+  {
+    tag: 'Python · CI/CD',
+    title: 'PyO3 Bindings, Jupyter & .duckpack Bundles',
+    keycap: 'duckpack.explore(con)',
+    body: 'Pop open the Terminal IDE directly on live in-memory Python connections with two-way SessionBridge sync, run pytest migrations, and ship immutable .duckpack snapshots in CI.',
+    href: '/duckpack/guides/python-and-notebooks/',
+    accent: 'green',
+  },
+];
+---
+
+<div class="dp-fgrid">
+  {features.map((f) => (
+    <a class:list={['dp-fcard', `accent-${f.accent}`]} href={f.href}>
+      <div class="dp-fcard-top">
+        <span class="dp-fcard-tag">{f.tag}</span>
+        <kbd class="dp-kbd">{f.keycap}</kbd>
+      </div>
+      <h3>{f.title}</h3>
+      <p>{f.body}</p>
+      <span class="dp-fcard-more">Read guide →</span>
+    </a>
+  ))}
+</div>
+
+<style>
+  .dp-fgrid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 1rem;
+    margin-top: 1rem;
+  }
+
+  .dp-fcard {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+    padding: 1.15rem 1.2rem;
+    border-radius: 8px;
+    border: 1px solid var(--dp-border);
+    background: var(--dp-bg-pane);
+    text-decoration: none !important;
+    transition: border-color 140ms ease, transform 140ms ease, background 140ms ease;
+  }
+
+  .dp-fcard:hover {
+    transform: translateY(-2px);
+    background: var(--dp-bg-elevated);
+  }
+
+  .dp-fcard.accent-cyan:hover { border-color: var(--dp-cyan); }
+  .dp-fcard.accent-yellow:hover { border-color: var(--dp-yellow); }
+  .dp-fcard.accent-green:hover { border-color: var(--dp-green); }
+
+  .dp-fcard-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+
+  .dp-fcard-tag {
+    font-family: var(--sl-font-mono);
+    font-size: 0.72rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--dp-cyan);
+  }
+
+  .dp-fcard.accent-yellow .dp-fcard-tag { color: var(--dp-yellow); }
+  .dp-fcard.accent-green .dp-fcard-tag { color: var(--dp-green); }
+
+  .dp-fcard h3 {
+    font-family: var(--sl-font-mono);
+    font-size: 1rem;
+    margin: 0.15rem 0 0 !important;
+    color: var(--sl-color-white);
+  }
+
+  [data-theme='light'] .dp-fcard h3 {
+    color: #0f172a;
+  }
+
+  .dp-fcard p {
+    margin: 0 !important;
+    font-size: 0.89rem;
+    line-height: 1.55;
+    color: var(--dp-text-muted);
+    flex: 1;
+  }
+
+  .dp-fcard-more {
+    font-family: var(--sl-font-mono);
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--dp-cyan);
+    margin-top: 0.25rem;
+  }
+</style>
